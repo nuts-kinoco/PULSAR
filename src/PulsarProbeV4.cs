@@ -8,7 +8,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
 
-internal static class PulsarProbe {
+internal static partial class PulsarProbe {
     const string Version = "0.5.1-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
@@ -114,7 +114,7 @@ internal static class PulsarProbe {
         Validate(selected);
         string root=Path.GetFullPath(selected).TrimEnd('\\');
         var q=new Stack<string>(); q.Push(root);
-        var vbSources=new List<VbInput>();
+        var vbSources=new List<VbInput>(); var csSources=new List<VbInput>();
         while(q.Count>0) {
             if(s.Dirs>=MaxDirs || s.Candidates>=MaxFiles || s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
             string d=q.Pop(); s.Dirs++;
@@ -139,8 +139,8 @@ internal static class PulsarProbe {
                     try {
                         if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0) { s.Skipped++; s.Notice("SKIPPED_LINK",rel,0); continue; }
                         var content=ReadText(file,s);
-                        if(!plc && ext==".vb") { vbSources.Add(new VbInput(content,rel)); continue; }
-                        bool ok=plc ? ParseLadder(content,rel,s) : ParseApp(content,rel,s,false,null,null);
+                        if(!plc) { (ext==".vb"?vbSources:csSources).Add(new VbInput(content,rel)); continue; }
+                        bool ok=ParseLadder(content,rel,s);
                         if(ok) s.Parsed++;
                         else { s.Unsupported++; s.Notice(plc?"UNRECOGNIZED_MNEMONIC_TEXT":"NO_KNOWN_APP_CALLS",rel,0); }
                     } catch(DecoderFallbackException) { s.Unsupported++; s.Notice("UNSUPPORTED_ENCODING",rel,0); }
@@ -155,15 +155,8 @@ internal static class PulsarProbe {
             } catch(IOException) { s.Skipped++; s.Notice("UNREADABLE_DIRECTORY",d==root?".":Relative(root,d),0); }
               catch(UnauthorizedAccessException) { s.Skipped++; s.Notice("UNREADABLE_DIRECTORY",d==root?".":Relative(root,d),0); }
         }
-        if(vbSources.Count!=0) {
-            var vbWorld=new VbWorld(vbSources,s);
-            foreach(var item in vbSources) {
-                try {
-                    bool ok=ParseApp(item.Content,item.Relative,s,true,vbWorld,item);
-                    if(ok) s.Parsed++; else { s.Unsupported++; s.Notice("NO_KNOWN_APP_CALLS",item.Relative,0); }
-                } catch(RegexMatchTimeoutException) { s.Skipped++; s.Notice("PATTERN_LIMIT",item.Relative,0); }
-            }
-        }
+        if(csSources.Count!=0) ParseApp(csSources,s,false);
+        if(vbSources.Count!=0) ParseApp(vbSources,s,true);
         return s;
     }
     static string[] Lines(string src) { return src.Replace("\r\n","\n").Replace('\r','\n').Split('\n'); }
@@ -447,6 +440,7 @@ internal static class PulsarProbe {
             if(more) {
                 int at=code.LastIndexOf('_'); clean[at]=mask[at]=' ';
             }
+            if(vb && !more && Regex.IsMatch(new string(clean),@"[&+=.,]\s*$")) more=true;
             body.Append(clean); masked.Append(mask);
             foreach(char c in mask) {
                 if(c=='(' || vb && c=='{') depth++;
@@ -505,40 +499,9 @@ internal static class PulsarProbe {
     static bool DeviceArg(string arg) {
         return KeyenceDeviceMember.IsMatch(Qualified(NamedArgument.Replace(arg,"")));
     }
-    static bool ParseApp(string src,string rel,Side s,bool vb,VbWorld world,VbInput vf) {
-        bool recognized=false;
-        foreach(var st in vb?vf.Body:Statements(src,rel,false,s)) {
-            foreach(Match m in Invocation.Matches(st.Code)) {
-                string name=m.Groups[1].Value;
-                if((Control.IsMatch(name) && !st.Code.Substring(0,m.Index).TrimEnd().EndsWith(".")) || Declaration(st,m,vb)) continue;
-                bool known=(vb?VbAny:Call).IsMatch(name+"(");
-                int first=m.Index+m.Length,end;
-                var args=Arguments(st,first,out end);
-                bool qualified=args!=null && args.Any(DeviceArg);
-                if(qualified && !vb && VbAny.IsMatch(name+"(")) known=true;
-                if(!known && !qualified) continue;
-                string mode=!known?"registered":name.StartsWith("Read",StringComparison.OrdinalIgnoreCase)?"read":"write";
-                int n=st.At(m.Index);
-                string tail=st.Text.Substring(first,end-first);
-                var arg=DeviceArgument.Match(tail);
-                if(qualified && args.Any(a=>NamedArgument.IsMatch(a))) {
-                    s.UnknownCall("UNSUPPORTED_ARGUMENTS",rel,n,mode,"");
-                } else if(known && arg.Success && !Generic.IsMatch(name) && !TextApi.IsMatch(name)) {
-                    string text=arg.Groups[1].Value;
-                    s.Add(text,mode,rel,n,name+(Canon(text)!=text.ToUpperInvariant()?" raw="+text:""));
-                } else if(vb) {
-                    if(!world.Resolve(st,n,args,mode,name,s,qualified)) continue;
-                } else {
-                    var member=qualified && args.Count>=2?KeyenceDeviceMember.Match(Qualified(args[0])):Match.Empty;
-                    if(member.Success && !args.Skip(1).Any(a=>KeyenceDeviceMember.IsMatch(Qualified(a))) &&
-                        Regex.IsMatch(args[1],"^(?:\"[0-9]+\"|[0-9]+)$"))
-                        s.Add(member.Groups[1].Value+args[1].Trim('"'),mode,rel,n,name+" keyence-qualified-device");
-                    else s.UnknownCall("NON_CONSTANT_BASE",rel,n,mode,"");
-                }
-                recognized=true;
-            }
-        }
-        return recognized;
+    static void ParseApp(List<VbInput> files,Side side,bool vb) {
+        var legacy=vb?new VbWorld(files,side):null;
+        new CsWorld(vb,legacy,side).Scan(files);
     }
 
     static readonly Regex VbContainer=Rx(@"^\s*(?:(?:Public|Private|Friend|Protected|Partial|NotInheritable|MustInherit)\s+)*(Namespace|Module|Class|Structure|Enum)\s+([A-Z_]\w*(?:\.[A-Z_]\w*)*)\b");
