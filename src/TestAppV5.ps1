@@ -5,12 +5,69 @@ $OutputEncoding=[Console]::OutputEncoding
 $out=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\out')).FullName
 if((Get-Item -LiteralPath $out).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'OUT_LINK'}
 $exe=Join-Path $out 'PulsarProbeV5.exe'
-if((& $exe --version) -cne '0.5.0-probe'){throw 'version'}
+if((& $exe --version) -cne '0.5.1-probe'){throw 'version'}
 if($Regression){
+    # Both binaries see the very same files, before Invoke-Fixture removes them.
     $sourceRoot=$PSScriptRoot
-    $suite=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TestProbeV4.ps1'))
-    $suite=$suite.Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.0-probe')
-    & ([scriptblock]::Create($suite.Replace('$PSScriptRoot','$sourceRoot'))) -ErrorAction Stop
+    $probeDir=Join-Path $out ('test-baseline-'+[Guid]::NewGuid().ToString('N'))
+    $baseSource=Join-Path $probeDir 'V4.cs'
+    $baseExe=Join-Path $probeDir 'V4.exe'
+    $comparison=@{Fixtures=0; References=0; Missing=0}
+    function Get-RefCounts([string]$reportText){
+        $counts=@{}
+        foreach($row in ($reportText -split "\r?\n")){
+            if($row -cmatch '^APP_REF (\S+) (.+:\d+) \[(read|write) (\w+)'){
+                $key=$Matches[1,2,3,4] -join ' '
+                $counts[$key]++
+            }elseif($row.StartsWith('APP_REF ')){throw "unparsed comparison row $row"}
+        }
+        return $counts
+    }
+    function Compare-Baseline([string]$candidate,[string]$plcRoot,[string]$appRoot){
+        $original=(& $baseExe --ladder $plcRoot --app $appRoot) -join "`n"
+        if($LASTEXITCODE -or $original -notmatch '(?m)^APP: .*skipped=0; cap=NO'){throw 'V4 comparison failed'}
+        $before=Get-RefCounts $original
+        $after=Get-RefCounts $candidate
+        $comparison.Fixtures++
+        foreach($key in $before.Keys){
+            $comparison.References+=$before[$key]
+            if($before[$key] -gt $after[$key]){
+                $comparison.Missing+=$before[$key]-$after[$key]
+                throw "lost V4 APP_REF fixture $($comparison.Fixtures) $key"
+            }
+        }
+    }
+    [void](New-Item -ItemType Directory -Path $probeDir)
+    try{
+        $blob=& git -C $sourceRoot rev-parse '0de82af:src/PulsarProbeV4.cs'
+        if($LASTEXITCODE -or $blob -notmatch '^[0-9a-f]{40}$'){throw 'V4 blob'}
+        $read=[Diagnostics.ProcessStartInfo]::new('git.exe',"cat-file blob $blob")
+        $read.WorkingDirectory=$sourceRoot
+        $read.UseShellExecute=$false
+        $read.CreateNoWindow=$true
+        $read.RedirectStandardOutput=$true
+        $fileStream=[IO.File]::Open($baseSource,'CreateNew','Write','None')
+        try{
+            $proc=[Diagnostics.Process]::Start($read)
+            try{$proc.StandardOutput.BaseStream.CopyTo($fileStream);$proc.WaitForExit();if($proc.ExitCode){throw 'V4 source'}}
+            finally{$proc.Dispose()}
+        }finally{$fileStream.Dispose()}
+        if((& git -C $sourceRoot hash-object --no-filters $baseSource) -ne $blob){throw 'V4 source mismatch'}
+        & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 "/out:$baseExe" $baseSource
+        if($LASTEXITCODE -or (& $baseExe --version) -cne '0.4.1-probe'){throw 'V4 build'}
+        $suite=[IO.File]::ReadAllText((Join-Path $sourceRoot 'TestProbeV4.ps1'))
+        $suite=$suite.Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.1-probe')
+        $hook='    foreach($path in $hashes.Keys){'
+        $suite=$suite.Replace($hook,'    Compare-Baseline $script:report $lad $app'+"`n"+$hook)
+        & ([scriptblock]::Create($suite.Replace('$PSScriptRoot','$sourceRoot')))
+        if($comparison.Fixtures -ne 182 -or !$comparison.References -or $comparison.Missing){throw 'incomplete V4 comparison'}
+        "V4_COMPARE fixtures=$($comparison.Fixtures) APP_REF=$($comparison.References) missing=$($comparison.Missing)"
+    }finally{
+        foreach($file in $baseExe,$baseSource){
+            if([IO.File]::Exists($file)){Remove-Item -LiteralPath $file}
+        }
+        [IO.Directory]::Delete($probeDir,$false)
+    }
 }
 $root=Join-Path $out ('test-app-'+[Guid]::NewGuid().ToString('N'))
 $lad=Join-Path $root 'plc'
@@ -25,7 +82,7 @@ function Add-Input([string]$path,[string]$data) {
     $writer=[IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($true))
     try{$writer.Write($data)}finally{$writer.Dispose()}
 }
-function Test-Source([string]$lang,[string]$source,[string[]]$expected,[string]$aux='', [hashtable]$table=@{}) {
+function Test-Source([string]$lang,[string]$source,[string[]]$expected,[string]$aux='', [hashtable]$table=@{}, [string]$structure='') {
     $script:runs++
     $path=Join-Path $app "sample.$lang"
     $other=Join-Path $app "part.$lang"
@@ -44,12 +101,15 @@ function Test-Source([string]$lang,[string]$source,[string[]]$expected,[string]$
                 $anchor=[regex]::Escape("table=sample.$lang`:$($table[$addr])")
                 if($detail -notmatch "$anchor\b"){throw "missing row $addr $anchor $detail"}
             }
+            if($addr -match '^DM(?:121[012]|61[01]|62[0-3])$' -and $detail -notmatch '\bconditional\b'){throw "missing conditional $line"}
+            if($structure -and (($detail -match '\bconditional\b') -ne ($structure -ne 'bare'))){throw "trace $structure $line"}
             $script:rows++
         }elseif($line -match '^APP UNRESOLVED_(\w+) (\S+):(\d+)$'){
             "$($Matches[2]) $($Matches[3]) ?"
             $script:unknown++
         }
     })
+    if($structure){$script:signature=($actual | ForEach-Object {$_ -replace '^\S+ \d+ ',''} | Sort-Object) -join '|'}
     $n=@($expected | Where-Object {$_ -like '* [?]'}).Count
     $r=$expected.Count-$n
     if(!($report -match '^MATCH=0;')){throw 'unexpected ladder match (registered or negative)'}
@@ -276,6 +336,172 @@ End Class
     }
     Test-Source $lang @($cs,$vb)[$ix] $tuples
 }
+function Test-DependentGuard([string]$lang){
+    $cs=$lang -eq 'cs'
+    $lines=[Collections.Generic.List[string]]::new()
+    $want=[Collections.Generic.List[string]]::new()
+    function Add-Line([string]$c,[string]$v,[string]$expected=''){
+        $text=if($cs){$c}else{$v}
+        if(!$text){return}
+        $lines.Add($text)
+        if($expected){$want.Add("sample.$lang $($lines.Count) $expected")}
+    }
+    Add-Line 'class Filter {' 'Class Filter'
+    Add-Line 'bool ready;' 'Private ready As Boolean'
+    Add-Line 'void Forward(int k) {' 'Private Sub Forward(k As Integer)'
+    Add-Line ' if (Allow(k)) {' ' If Allow(k) Then'
+    Add-Line '  bus.ReadWord($"DM{200+k}");' '  bus.ReadWord($"DM{200+k}")' '?'
+    Add-Line ' }' ' End If'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void OnSignal(object s, EventArgs e) {' 'Private Sub OnSignal(s As Object, e As EventArgs)'
+    Add-Line ' bus.ReadWord("DM611");' ' bus.ReadWord("DM611")' 'read DM611'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Fixed() {' 'Private Sub Fixed()'
+    Add-Line ' bus.ReadWord("DM610");' ' bus.ReadWord("DM610")' 'read DM610'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line ' Changed += OnSignal;' ' AddHandler Changed, AddressOf OnSignal'
+    Add-Line ' if(ready) Fixed();' ' If ready Then Fixed()'
+    Add-Line ' for(int i=0;i<4;i++) {' ' For i As Integer = 0 To 3'
+    Add-Line '  Forward(i);' '  Forward(i)'
+    Add-Line '  var gate=ready;' '  Dim gate=ready'
+    Add-Line '  gate=Check();' '  gate=Check()'
+    Add-Line '  if(gate) {' '  If gate Then'
+    Add-Line '   bus.ReadWord($"DM{620+i}");' '   bus.ReadWord($"DM{620+i}")' 'read DM620'
+    foreach($id in 621..623){$want.Add("sample.$lang $($lines.Count) read DM$id")}
+    Add-Line '  }' '  End If'
+    Add-Line '  var ok=Allow(i);' '  Dim ok=Allow(i)'
+    Add-Line '  if (ok) {' '  If ok Then'
+    Add-Line '   bus.ReadWord($"DM{300+i}");' '   bus.ReadWord($"DM{300+i}")' '?'
+    Add-Line '  }' '  End If'
+    Add-Line '  if (ready && i>0) {' '  If ready AndAlso i>0 Then'
+    Add-Line '   bus.ReadWord($"DM{400+i}");' '   bus.ReadWord($"DM{400+i}")' '?'
+    Add-Line '  }' '  End If'
+    Add-Line '  result = Allow(i) ? bus.ReadWord($"DM{500+i}") : 0;' '  result = If(Allow(i), bus.ReadWord($"DM{500+i}"), 0)' '?'
+    Add-Line '  if (i==2) {' '  If i=2 Then'
+    Add-Line '   bus.ReadWord($"DM{600+i}");' '   bus.ReadWord($"DM{600+i}")' 'read DM602'
+    Add-Line '  }' '  End If'
+    Add-Line ' }' ' Next'
+    Add-Line ' var list=new Entry[]{new Entry{Tag="DM700"},new Entry{Tag="DM701"}};' ' Dim list=New Entry() {New Entry With {.Tag="DM700"},New Entry With {.Tag="DM701"}}'
+    Add-Line ' foreach(var row in list) {' ' For Each row In list'
+    Add-Line '  if(Keep(row)) {' '  If Keep(row) Then'
+    Add-Line '   bus.ReadWord(row.Tag);' '   bus.ReadWord(row.Tag)' '?'
+    Add-Line '  }' '  End If'
+    Add-Line '  switch(Lookup(row)) {' '  Select Case Lookup(row)'
+    Add-Line '   case 1:' '   Case 1'
+    Add-Line '    bus.WriteWord(row.Tag,0);' '    bus.WriteWord(row.Tag,0)' '?'
+    Add-Line '    break;' ''
+    Add-Line '  }' '  End Select'
+    Add-Line ' }' ' Next'
+    Add-Line ' string address;' ' Dim address As String'
+    Add-Line ' if (ready) {' ' If ready Then'
+    Add-Line '  address="DM801";' '  address="DM801"'
+    Add-Line ' } else {' ' Else'
+    Add-Line '  address="DM802";' '  address="DM802"'
+    Add-Line ' }' ' End If'
+    Add-Line ' bus.ReadWord(address);' ' bus.ReadWord(address)' '?'
+    Add-Line ' bus.ReadWord(ready?"DM803":"DM804");' ' bus.ReadWord(If(ready,"DM803","DM804"))' '?'
+    Add-Line ' if(false && Check()) bus.ReadWord("DM808");' ' If False AndAlso Check() Then bus.ReadWord("DM808")'
+    Add-Line ' if(false) bus.ReadWord("DM805");' ' If False Then bus.ReadWord("DM805")'
+    Add-Line ' result=false?bus.ReadWord("DM806"):0;' ' result=If(False,bus.ReadWord("DM806"),0)'
+    Add-Line ' if(true) {} else bus.ReadWord("DM807");' ' If True Then result=0 Else bus.ReadWord("DM807")'
+    Add-Line '}' 'End Sub'
+    Add-Line '}' 'End Class'
+    Test-Source $lang ($lines -join "`n") $want
+    "PASS guard controls $lang unresolved=8 static=1 conditional=6 false_refs=0"
+}
+function Test-ConditionalMatrix([string]$lang){
+    $cs=$lang -eq 'cs'
+    # % marks one complete expression, never part of an address argument.
+    $cases=[ordered]@{}
+    function Envelope([string]$name,[string]$c,[string]$v){
+        $cases[$name]=if($cs){$c}else{$v.Replace('|',"`n")}
+    }
+    Envelope bare '%;' '%'
+    Envelope field 'if (ready) { %; }' 'If ready Then|%|End If'
+    Envelope inline 'if (mode == "1") %;' 'If mode = "1" Then %'
+    Envelope elseif 'if (ready) {} else if (Check()) { %; }' 'If ready Then|ElseIf Check() Then|%|End If'
+    Envelope alternate 'if (ready) {} else { %; }' 'If ready Then|Else|%|End If'
+    Envelope select 'switch (mode) {case "1": %; break;}' 'Select Case mode|Case "1"|%|End Select'
+    Envelope default 'switch (mode) {case "1": break; default: %; break;}' 'Select Case mode|Case "1"|Case Else|%|End Select'
+    Envelope combined 'if (ready && Check()) { %; }' 'If ready AndAlso Check() Then|%|End If'
+    Envelope shortCircuit 'if (ready && %) {}' 'If ready AndAlso % Then|End If'
+    Envelope predicate 'if (Check()) { %; }' 'If Check() Then|%|End If'
+    Envelope reassigned 'if (gate) { %; }' 'If gate Then|%|End If'
+    Envelope ternary 'result = ready ? % : 0;' 'result = If(ready, %, 0)'
+    Envelope ternaryElse 'result = ready ? 0 : %;' 'result = If(ready, 0, %)'
+    Envelope optional '%;' '%'
+    Envelope fallback 'result = prior ?? %;' 'result = If(prior, %)'
+    Envelope try 'try { %; } catch {}' 'Try|%|Catch|End Try'
+    Envelope catch 'try {} catch { %; }' 'Try|Catch|%|End Try'
+    Envelope finally 'try {} finally { %; }' 'Try|Finally|%|End Try'
+    Envelope using 'using (Open()) { %; }' 'Using stream = Open()|%|End Using'
+    Envelope lock 'lock (gateLock) { %; }' 'SyncLock gateLock|%|End SyncLock'
+    Envelope while 'while (ready) { %; }' 'While ready|%|End While'
+    Envelope do 'do { %; } while (ready);' 'Do|%|Loop While ready'
+    Envelope lambda 'action = () => %;' 'action = Sub() %'
+    Envelope blockLambda 'action = () => { %; };' 'action = Sub()|%|End Sub'
+    Envelope event 'Changed += (s,e) => { %; };' 'AddHandler Changed, Sub(s,e) %'
+    Envelope nested 'if (ready) { switch(mode) {case "on": %; break;} }' 'If ready Then|Select Case mode|Case "on"|%|End Select|End If'
+    Envelope nestedElse 'if (Check()) { if (ready) {} else { %; } }' 'If Check() Then|If ready Then|Else|%|End If|End If'
+    Envelope outerLoop 'if (ready) { %; }' 'If ready Then|%|End If'
+    $baseline=''
+    foreach($key in $cases.Keys){
+        $lines=[Collections.Generic.List[string]]::new()
+        $want=[Collections.Generic.List[string]]::new()
+        function Put([string]$c,[string]$v){
+            $fragment=if($cs){$c}else{$v.Replace('|',"`n")}
+            foreach($line in ($fragment -split "`n")){$lines.Add($line)}
+        }
+        function Place([string]$expression,[string[]]$refs,[bool]$loop=$false){
+            if($key -eq 'optional'){
+                if($expression.Contains('.')){$expression=$expression -replace '^(\w+)\.','$1?.'}
+                else{$expression=$(if($cs){'this?.'}else{'Me?.'})+$expression}
+            }
+            $template=$cases[$key]
+            if($loop){
+                $forStart=if($cs){'for(int i = 0; i < 3; i++) {'}else{'For i As Integer = 0 To 2'}
+                $forEnd=if($cs){'}'}else{'Next'}
+                if($key -eq 'outerLoop'){
+                    $template=$template.Replace('%',"$forStart`n%"+$(if($cs){';'}else{''})+"`n$forEnd")
+                }else{$template="$forStart`n$template`n$forEnd"}
+            }
+            $pos=$lines.Count+($template.Substring(0,$template.IndexOf('%')) -split "`n").Count
+            foreach($ref in $refs){$want.Add("sample.$lang $pos $ref")}
+            foreach($line in ($template.Replace('%',$expression) -split "`n")){$lines.Add($line)}
+        }
+        Put 'class Control {' 'Class Control'
+        Put 'bool ready;' 'Private ready As Boolean'
+        Put 'string mode;' 'Private mode As String'
+        Put 'const string FixedTag = "DM501";' 'Private Const FixedTag As String = "DM501"'
+        Put 'int Fetch(string tag) {' 'Private Function Fetch(tag As String) As Integer'
+        $want.Add("sample.$lang $($lines.Count+1) read DM503")
+        Put 'return bus.ReadWord(tag);' 'Return bus.ReadWord(tag)'
+        Put '}' 'End Function'
+        Put 'void Inner(string tag) {' 'Private Sub Inner(tag As String)'
+        Put 'var gate=ready; gate=Check();' 'Dim gate=ready|gate=Check()'
+        Place 'bus.ReadWord(tag)' 'read DM509'
+        Put '}' 'End Sub'
+        Put 'void Run() {' 'Sub Run()'
+        Put 'var gate=ready; gate=Check();' 'Dim gate=ready|gate=Check()'
+        Put 'Inner("DM509");' 'Inner("DM509")'
+        Place 'bus.WriteWord("DM500", 1)' 'write DM500'
+        Place 'bus.ReadWord(FixedTag)' 'read DM501'
+        Place 'bus.ReadDevice(Area.DM, 502)' 'read DM502'
+        Place 'Fetch("DM503")' @()
+        $expr=if($cs){'bus.ReadWord("DM" + (504+i))'}else{'bus.ReadWord("DM" & (504+i))'}
+        Place $expr @('read DM504','read DM505','read DM506') $true
+        Place 'wire.Send("RDS DM507 3")' 'read DM507 x3'
+        Place 'bank.Remember("DM508")' 'registered DM508'
+        Put '}' 'End Sub'
+        Put '}' 'End Class'
+        try{Test-Source $lang ($lines -join "`n") $want '' @{} $key}
+        catch{throw "matrix $lang $key $($_.Exception.Message)"}
+        if($key -eq 'bare'){$baseline=$script:signature}
+        elseif($baseline -cne $script:signature){throw "changed output $lang $key"}
+    }
+    "PASS matrix $lang structures=$($cases.Count-1) forms=7 + inner wrapper"
+}
 function Test-Controls([string]$lang){
     $cs=$lang -eq 'cs'
     $lines=[Collections.Generic.List[string]]::new()
@@ -378,13 +604,13 @@ function Test-Controls([string]$lang){
     Emit '   plc.ReadWord(r);' '   plc.ReadWord(r)' '?'
     Emit ' }' ' Next'
     Emit ' if (flag) {' ' If flag Then'
-    Emit '   plc.ReadWord("DM1210");' '   plc.ReadWord("DM1210")' '?'
+    Emit '   plc.ReadWord("DM1210");' '   plc.ReadWord("DM1210")' 'read DM1210'
     Emit ' } else {' ' Else'
-    Emit '   plc.ReadWord("DM1211");' '   plc.ReadWord("DM1211")' '?'
+    Emit '   plc.ReadWord("DM1211");' '   plc.ReadWord("DM1211")' 'read DM1211'
     Emit ' }' ' End If'
     Emit ' switch(config.Key) {' ' Select Case config.Key'
     Emit '   case 1:' ' Case 1'
-    Emit '     plc.ReadWord("DM1212");' '   plc.ReadWord("DM1212")' '?'
+    Emit '     plc.ReadWord("DM1212");' '   plc.ReadWord("DM1212")' 'read DM1212'
     Emit '     break;' ''
     Emit ' }' ' End Select'
     Emit ' plc.ReadDevice(Area.DM, config.Number);' ' plc.ReadDevice(Area.DM, config.Number)' '?'
@@ -396,12 +622,14 @@ function Test-Controls([string]$lang){
     Emit ' }' ' End Sub'
     Emit '}' 'End Class'
     Test-Source $lang ($lines -join "`n") $want
-    "PASS $lang controls=$($want.Count) unresolved, 0 references"
+    "PASS $lang controls=$($want.Count-3) unresolved, 3 fixed conditional references"
 }
 try {
     foreach($dir in $root,$lad,$app){[void](New-Item -ItemType Directory -Path $dir);$owned.Add($dir)}
     Add-Input (Join-Path $lad 'synthetic.mnemonic') "MOV K1 DM99999`nMOV K1 DM130`nMOV K1 EM131`nMOV K1 DM141"
     foreach($language in 'cs','vb'){
+        Test-DependentGuard $language
+        Test-ConditionalMatrix $language
         Test-Edges $language
         Test-Controls $language
         New-Scenario $language 12000 $false
