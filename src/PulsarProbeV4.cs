@@ -9,18 +9,17 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static class PulsarProbe {
-    const string Version = "0.4.1-probe";
+    const string Version = "0.5.0-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
         ".git", ".vs", ".idea", ".venv", "bin", "obj", "node_modules", "packages", ".cache", "vendor", "dist", "__pycache__"
     }, StringComparer.OrdinalIgnoreCase);
-    const string DevicePattern = @"(?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z|D|M|X|Y)[0-9]+(?:\.[0-9]+)?";
+    const string DevicePattern = @"(?:(?:DM|EM|FM|ZF|TM|CM|R|DR|MR|LR|CR|T|C|CTH|CTC|Z|D|M|X|Y)[0-9]+|[BW][0-9A-F]+)(?:\.[0-9]+)?";
     static Regex Rx(string x) { return new Regex(x, RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1)); }
     static readonly Regex Device = Rx("^" + DevicePattern + "$");
     static readonly Regex DeviceArgument = Rx("^\\s*\"(" + DevicePattern + ")\"\\s*(?=[,)])");
-    static readonly Regex Constant = Rx(@"^(?:(?:K|#)?[+-]?\d+|H[0-9A-F]+)$");
-    static readonly Regex Instructions = Rx(@"^(?:(?:\d+[: ]|N\d+\s+)\s*)?([A-Z][A-Z0-9.]*)(?:\s+|$)(.*)$");
+    static readonly Regex Constant = Rx(@"^(?:(?:K|#)?[+-]?\d+(?:\.\d+)?(?:E[+-]?\d+)?|[H$][0-9A-F]+)$");
     static readonly Regex Call = Rx(@"\b((?:Read|Write)(?:Device(?:Block|Random)?|Word(?:s)?|Bit(?:s)?|Int16|Int32|UInt16|UInt32|Bool(?:ean)?|String|Data|Register(?:s)?|Plc)(?:Async)?)\s*\(");
     static readonly Regex VbAny = Rx(@"\b((?:Read|Write)(?:Device(?:Block|Random)?|Word(?:s)?|Bit(?:s)?|Int16|Int32|UInt16|UInt32|Bool(?:ean)?|String|Text|Data|Register(?:s)?|Plc)?(?:Async)?)\s*\(");
     static readonly Regex VbXml = Rx(@"(?:=|\bReturn\b)\s*<\w");
@@ -29,10 +28,14 @@ internal static class PulsarProbe {
 
     sealed class Use {
         public string Address, Mode, RelativePath, Token;
+        public string Kind, Width, Area;
+        public long Start, Last;
+        public bool Definite, Indexed;
         public int Line;
         public string Anchor() { return RelativePath + ":" + Line + " [" + Mode + " " + Token + "]"; }
     }
     sealed class Side {
+        public int Headers, Structures;
         public readonly List<Use> Uses = new List<Use>();
         public readonly List<string> Notices = new List<string>();
         public int Candidates, Parsed, Unsupported, Unresolved, Unknown, Skipped, IgnoredDirs, Dirs;
@@ -165,33 +168,216 @@ internal static class PulsarProbe {
         return s;
     }
     static string[] Lines(string src) { return src.Replace("\r\n","\n").Replace('\r','\n').Split('\n'); }
+    static readonly Regex StepNumber=Rx(@"^(?:N?\d+:\s*|N?\d+\s+)");
+    static readonly Regex Heading=Rx(@"^[A-Z_][\w.-]*\s*:");
+    static readonly Regex SplitOperands=Rx(@"[\s,]+");
+    const string IndexedPattern=@"("+DevicePattern+@")(?::(Z\d+|#[+-]?\d+))?";
+    static readonly Regex Operand=Rx("^"+IndexedPattern+"$");
+    static readonly Regex Mention=Rx(@"(?<![\w$])"+IndexedPattern+@"(?!\w)");
+    static readonly Regex Compare=Rx(@"^(LD|AND|OR)(=|<>|<=|>=|<|>)$");
+    static readonly Regex BitRead=Rx(@"^(LD|LDB|AND|ANB|OR|ORB|(?:LD|AN|OR)[PF]B?)$");
+    static readonly Regex BitWrite=Rx(@"^(OUT|OUB|SET|RES|RST|DIFU|DIFD)$");
+    static readonly Regex Structural=Rx(@"^(END|ENDH|NOP|MPS|MRD|MPP|ANL|ORL|CON|INV|MEP|MEF|MC|MCR|RET|NEXT|BREAK|RETURN)$");
+    static readonly Regex LabelControl=Rx(@"^(CALL|SBN|CJ|NCJ|GOTO|LABEL|SCJ)$");
+    static readonly Regex Linear=Rx(@"^(DM|EM|FM|ZF|TM|CM|W)$");
+
+    // Keep a single opaque token per literal. Comment delimiters inside quotes are data.
+    static string LadderCode(string raw,ref string endComment) {
+        var b=new StringBuilder();
+        for(int i=0;i<raw.Length;i++) {
+            if(endComment!=null) {
+                int stop=raw.IndexOf(endComment,i,StringComparison.Ordinal);
+                if(stop<0) break;
+                i=stop+1; endComment=null; continue;
+            }
+            char c=raw[i], next=i+1<raw.Length?raw[i+1]:'\0';
+            if(c==';'||c=='\''||(c=='/'&&next=='/')) break;
+            if((c=='/'||c=='(')&&next=='*') {
+                endComment=c=='/'?"*/":"*)"; b.Append(' '); i++; continue;
+            }
+            if(c!='"') { b.Append(c); continue; }
+            int bytes=0; bool ascii=true;
+            while(++i<raw.Length) {
+                if(raw[i]=='"') {
+                    if(i+1>=raw.Length || raw[i+1]!='"') break;
+                    i++;
+                } else if(raw[i]=='\\' && i+1<raw.Length && raw[i+1]=='"') {
+                    ascii=false; i++;
+                } else if(raw[i]>127) ascii=false;
+                bytes++;
+            }
+            b.Append(i==raw.Length?"!unterminated":ascii?"\""+bytes:"\"?");
+        }
+        return StepNumber.Replace(b.ToString().Trim(),"").ToUpperInvariant();
+    }
+    static bool HexArea(string area) { return area=="W" || area=="B"; }
+    static bool Location(string address,out string area,out long number) {
+        var m=Numbered.Match(address);
+        area=m.Groups[1].Value;
+        var style=HexArea(area)?System.Globalization.NumberStyles.AllowHexSpecifier:System.Globalization.NumberStyles.None;
+        return Int64.TryParse(m.Groups[2].Value,style,System.Globalization.CultureInfo.InvariantCulture,out number)
+            && number>=0 && number<=Int32.MaxValue;
+    }
+    static string AtOffset(string area,long number) {
+        return area+number.ToString(HexArea(area)?"X":"D",System.Globalization.CultureInfo.InvariantCulture);
+    }
+    static bool Unsigned(string token,out int n) {
+        bool hex=token.StartsWith("$")||token.StartsWith("H");
+        return Int32.TryParse(token.TrimStart('$','H','K','#'),hex?System.Globalization.NumberStyles.AllowHexSpecifier:
+            System.Globalization.NumberStyles.Integer,System.Globalization.CultureInfo.InvariantCulture,out n) && n>=0 && Constant.IsMatch(token);
+    }
+
+    // One character per explicit operand: r/w/b = read/write/both, n = 16-bit count.
+    // The special cases below change widths, never the order of the operands.
+    static string Signature(string op,string suffix) {
+        if(suffix=="") {
+            if(BitRead.IsMatch(op)) return "r";
+            if(BitWrite.IsMatch(op)) return "w";
+            if(op=="SMOV") return "rw";
+            if(op=="SADD") return "rrw";
+            if(op=="SCMP") return "rr";
+            if(op=="TMR"||op=="TMH"||op=="TMS") return "wr";
+        }
+        if(suffix!="" && suffix!="U" && suffix!="D" && suffix!="S" && suffix!="L" && suffix!="F" && suffix!="DF") return null;
+        if(Compare.IsMatch(op)) return "rr";
+        switch(op) {
+            case "MOV": return "rw";
+            case "LDA": case "ADD": case "SUB": case "MUL": case "DIV": case "CMP": return "r";
+            case "STA": return "w";
+            case "CAL+": case "CAL-": case "CAL*": case "CAL/": return "rrw";
+            case "FMOV": return "rwn";
+        }
+        if(suffix=="F"||suffix=="DF") return null;
+        if(op=="INC"||op=="DEC") return "b";
+        if(op=="CAL<<"||op=="CAL>>") return "bn";
+        if(suffix=="S"||suffix=="L") return null;
+        switch(op) {
+            case "CAL&": case "CAL|": case "CAL^": return "rrw";
+            case "CAL~": return "rw";
+            case "BMOV": return "rwn";
+            case "FOR": return "r";
+            default: return null;
+        }
+    }
+    static void Record(Side s,string rel,int line,string token,string address,string mode,string width,
+                       string kind="PLC_REF",int span=1,bool definite=true,string indexed=null) {
+        if(s.Uses.Count>=MaxFindings) { s.Limited=true; return; }
+        string key=Canon(address),area; long start;
+        bool linear=Location(key,out area,out start) && Linear.IsMatch(area) && key.IndexOf('.')<0;
+        if(indexed!=null) token+=" indexed="+indexed;
+        if(key!=address) token+=" raw="+address;
+        if(width!=null) token+=" width="+width;
+        long last=linear?start+span-1:-1;
+        if(kind=="RANGE" || (kind=="PLC_REF" && width=="string"))
+            token+=" "+(definite?"end=":"max=")+(linear?AtOffset(area,last):"?");
+        s.Uses.Add(new Use {Address=key, RelativePath=rel, Line=line, Mode=mode, Token=token,
+            Width=width,Kind=kind,Area=area,Start=start,Last=last,Definite=definite,Indexed=indexed!=null});
+    }
+    static void RecordOperand(Side s,string rel,int line,string token,Match operand,string mode,string width,
+                              int words,bool range,bool definite) {
+        string address=operand.Groups[1].Value, index=operand.Groups[2].Value;
+        if(index.Length!=0) {
+            Record(s,rel,line,token,address,mode,width,"INDEX",indexed:operand.Value);
+            if(index[0]=='Z') Record(s,rel,line,token+" index-register",index,"read","32bit");
+            return;
+        }
+        if(range) {
+            Record(s,rel,line,token,address,mode,width,"RANGE",words,definite);
+            return;
+        }
+        Record(s,rel,line,token,address,mode,width,"PLC_REF",words,definite);
+        if(words<=1 || width=="string") return;
+        string area; long start;
+        if(!Location(address,out area,out start) || !Linear.IsMatch(area)) return;
+        for(int offset=1;offset<words;offset++)
+            Record(s,rel,line,token+" from="+Canon(address)+" offset="+offset,AtOffset(area,start+offset),mode,width);
+    }
+    static bool ParseOperation(Side s,string rel,int line,string token,string[] args) {
+        string name=token.StartsWith("@")?token.Substring(1):token;
+        int dot=name.IndexOf('.');
+        string op=dot<0?name:name.Substring(0,dot), suffix=dot<0?"":name.Substring(dot+1);
+        if(dot>=0 && suffix=="") return false;
+        int count;
+        if((args.Length==0 && Structural.IsMatch(name)) ||
+           (args.Length==1 && LabelControl.IsMatch(name) && Unsigned(args[0],out count))) {
+            s.Structures++; return true;
+        }
+        string sig=Signature(op,suffix);
+        if(sig==null || args.Length!=sig.Length) return false;
+        bool timer=op=="TMR"||op=="TMH"||op=="TMS";
+        bool text=op=="SMOV"||op=="SADD"||op=="SCMP";
+        bool bit=BitRead.IsMatch(op)||BitWrite.IsMatch(op);
+        bool block=op=="BMOV"||op=="FMOV";
+        int size=timer || suffix=="D"||suffix=="L"||suffix=="F"?2:suffix=="DF"?4:1;
+        if(timer) {
+            string id=args[0].StartsWith("T")?args[0].Substring(1):args[0];
+            int no;
+            if(!Unsigned(id,out no) || no>3999) return false;
+            args[0]="T"+no;
+        }
+        // Validate the entire instruction before emitting any definite references.
+        var operands=args.Select(x=>Operand.Match(x)).ToArray();
+        for(int i=0;i<args.Length;i++) {
+            if(operands[i].Success) {
+                if(!bit && operands[i].Groups[1].Value.Contains(".")) return false;
+                continue;
+            }
+            if(sig[i]=='w'||sig[i]=='b'||(op=="BMOV"&&i==0)) return false;
+            if(text ? !args[i].StartsWith("\"") : !Constant.IsMatch(args[i])) return false;
+        }
+        count=65535;
+        bool fixedCount=block && !operands[2].Success;
+        if(fixedCount && (!Unsigned(args[2],out count) || count>65535 || count==0)) return false;
+        if(op=="FOR" && !operands[0].Success) s.Structures++;
+        for(int i=0;i<args.Length;i++) {
+            if(!operands[i].Success) continue;
+            string mode=sig[i]=='b'?"both":sig[i]=='w'?"write":"read";
+            int words=sig[i]=='n'?1:size;
+            if(i==2 && (op=="CAL*"||op=="CAL/") && suffix!="F" && suffix!="DF") words*=2;
+            bool range=block && (i==1 || (op=="BMOV"&&i==0));
+            string width=bit?"bit":text?"string":words+"word";
+            bool definite=true;
+            if(range) {
+                width+="*"+(fixedCount?count.ToString():"?");
+                words*=count; definite=fixedCount;
+            } else if(text) {
+                definite=false; words=1000;
+                if(mode=="write") {
+                    int bytes=1;
+                    definite=true;
+                    for(int j=0;j<i;j++) {
+                        int len;
+                        if(!args[j].StartsWith("\"") || !Int32.TryParse(args[j].Substring(1),out len)) { definite=false; break; }
+                        bytes+=len;
+                    }
+                    if(definite) words=(bytes+1)/2;
+                }
+            }
+            RecordOperand(s,rel,line,token,operands[i],mode,width,words,range,definite);
+        }
+        return true;
+    }
     static bool ParseLadder(string src,string rel,Side s) {
-        bool recognized=false; int n=0; int bad=0;
+        bool recognized=false; int n=0;
+        string endComment=null;
         foreach(string raw in Lines(src)) {
             n++;
-            string line=Regex.Replace(raw,@"(?:;|//|').*$","").Trim();
+            string line=LadderCode(raw,ref endComment);
             if(line.Length==0) continue;
-            var m=Instructions.Match(line);
-            if(!m.Success) { bad++; s.Notice("UNPARSED_LADDER",rel,n); continue; }
-            string op=m.Groups[1].Value.ToUpperInvariant();
-            string[] args=m.Groups[2].Value.Split(new [] {' ', '\t', ','},StringSplitOptions.RemoveEmptyEntries);
-            if(op=="END" || op=="ENDH" || op=="NOP") {
-                if(args.Length==0) { continue; }
-            }
-            if((op=="LD" || op=="LDB" || op=="AND" || op=="ANB" || op=="OR" || op=="ORB" ||
-                op=="OUT" || op=="SET" || op=="RES" || op=="RST") && args.Length==1 && Device.IsMatch(args[0])) {
+            if(s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
+            if(Heading.IsMatch(line) && !Mention.IsMatch(line)) { s.Headers++; recognized=true; continue; }
+            string[] parts=SplitOperands.Split(line);
+            string token=parts[0];
+            if(ParseOperation(s,rel,n,token,parts.Skip(1).ToArray())) { recognized=true; continue; }
+            s.Unknown++; s.Notice("UNPARSED_LADDER",rel,n);
+            foreach(Match m in Mention.Matches(line)) {
+                if(s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
+                string index=m.Groups[2].Value;
+                Record(s,rel,n,token,m.Groups[1].Value,"unknown",null,"MENTION",indexed:index==""?null:m.Value);
+                if(index.StartsWith("Z")) Record(s,rel,n,token,index,"unknown",null,"MENTION");
                 recognized=true;
-                s.Add(args[0], op=="LD" || op=="LDB" || op=="AND" || op=="ANB" || op=="OR" || op=="ORB"?"read":"write",rel,n,op+(Canon(args[0])!=args[0].ToUpperInvariant()?" raw="+args[0]:""));
-            } else if((op=="MOV" || op=="DMOV") && args.Length==2 &&
-                (Device.IsMatch(args[0]) || Constant.IsMatch(args[0])) && Device.IsMatch(args[1])) {
-                recognized=true;
-                if(Device.IsMatch(args[0])) s.Add(args[0],"read",rel,n,op+(Canon(args[0])!=args[0].ToUpperInvariant()?" raw="+args[0]:""));
-                s.Add(args[1],"write",rel,n,op+(Canon(args[1])!=args[1].ToUpperInvariant()?" raw="+args[1]:""));
-            } else {
-                bad++; s.Notice("UNPARSED_LADDER",rel,n);
             }
         }
-        s.Unknown+=bad;
         return recognized;
     }
     // Keep the code mask aligned with the original text, including physical newlines.
@@ -371,13 +557,13 @@ internal static class PulsarProbe {
     static readonly Regex VbRef=Rx(@"^[A-Z_]\w*(?:\.[A-Z_]\w*)*$");
     static readonly Regex DecimalDigits=Rx(@"^[0-9]+$");
     static readonly Regex LiteralAtom=Rx("^\"([A-Z0-9.]+)\"$");
-    static readonly Regex CanonDm=Rx(@"^DM([0-9]+)$");
+    static readonly Regex Numbered=Rx(@"^(DM|EM|FM|ZF|TM|CM|R|DR|MR|LR|CR|T|C|CTH|CTC|Z|D|M|X|Y|B|W)([0-9A-F]+)(\.[0-9]+)?$");
     static string Canon(string value) {
         string upper=value.ToUpperInvariant();
-        var dm=CanonDm.Match(upper);
-        if(!dm.Success) return upper;
-        string tail=dm.Groups[1].Value.TrimStart('0');
-        return "DM"+(tail.Length==0?"0":tail);
+        var m=Numbered.Match(upper);
+        if(!m.Success) return upper;
+        string tail=m.Groups[2].Value.TrimStart('0');
+        return m.Groups[1].Value+(tail.Length==0?"0":tail)+m.Groups[3].Value;
     }
     sealed class VbInput {
         public readonly string Content,Relative;
@@ -1108,7 +1294,8 @@ internal static class PulsarProbe {
             side,v.Candidates,v.Parsed,v.Uses.Count,v.Unsupported,v.Unresolved,v.Unknown,v.Skipped,v.Limited?"YES":"NO",v.IgnoredDirs,v.Bytes));
     }
     static Dictionary<string,List<Use>> Group(Side side) {
-        return side.Uses.Where(u=>u.Mode!="registered").GroupBy(u=>u.Address,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.ToList(),StringComparer.Ordinal);
+        return side.Uses.Where(u=>u.Mode!="registered" && (u.Kind==null || u.Kind=="PLC_REF"))
+            .GroupBy(u=>u.Address,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.ToList(),StringComparer.Ordinal);
     }
     static string Sample(List<Use> uses) {
         return string.Join(" | ",uses.Take(5).Select(u=>u.Anchor()).ToArray()) + (uses.Count>5?" | +"+(uses.Count-5)+" refs":"");
@@ -1118,9 +1305,11 @@ static string BaseAddress(string key) {
         return dot<0?key:key.Substring(0,dot);
     }
     static bool BitEvidence(Use u) {
+        if(u.Width!=null) return u.Width=="bit";
         return u.Address.IndexOf('.')>=0 || Regex.IsMatch(u.Token,@"^(?:Read|Write)(?:Bit(?:s)?|Bool(?:ean)?)(?:Async)?(?:\s|$)",RegexOptions.IgnoreCase);
     }
     static bool WholeEvidence(Use u) {
+        if(u.Width!=null) return u.Width!="bit";
         if(u.Address.IndexOf('.')>=0)return false;
         return Regex.IsMatch(u.Token,@"^(?:MOV|DMOV|(?:Read|Write)(?:Word(?:s)?|Int(?:16|32)|UInt(?:16|32)|Text|String)(?:Async)?)(?:\s|$)",RegexOptions.IgnoreCase);
     }
@@ -1128,24 +1317,66 @@ static string BaseAddress(string key) {
         return (plc.Any(BitEvidence)&&app.Any(WholeEvidence)) ||
                (plc.Any(WholeEvidence)&&app.Any(BitEvidence));
     }
+    static bool Writes(Use u) { return u.Mode=="write" || u.Mode=="both"; }
     static string VerifyQuestion(List<Use> plc,List<Use> app) {
-        if(plc.Any(x=>x.Mode=="write") && app.Any(x=>x.Mode=="write"))
+        if(plc.Any(Writes) && app.Any(Writes))
             return " | PLC担当とアプリ担当に確認：同じ番地の書込み担当はどちらですか？";
         if(plc.All(x=>x.Mode=="read") && app.All(x=>x.Mode=="read"))
             return " | PLC担当に確認：この値を設定するラダー行はどこですか？";
-        if(plc.Any(x=>x.Mode=="write"))
+        if(plc.Any(Writes))
             return " | PLC担当に確認：値を書き込む条件と値の型を、このPLC行で示せますか？";
         return " | アプリ担当に確認：書込み契機とデータの型を、この呼出し行で示せますか？";
+    }
+    sealed class LadderChecks {
+        readonly ILookup<string,Use> mentions,registered,indexed,ranges;
+        public int MentionChecks, RangeChecks, IndexChecks, WriteBoth;
+        public readonly StringBuilder Details=new StringBuilder();
+        public LadderChecks(Side plc,Side app) {
+            mentions=plc.Uses.Where(u=>u.Kind=="MENTION"&&!u.Indexed).ToLookup(u=>u.Address);
+            registered=app.Uses.Where(u=>u.Mode=="registered").ToLookup(u=>u.Address);
+            indexed=plc.Uses.Where(u=>u.Indexed).ToLookup(u=>u.Area);
+            ranges=plc.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start))
+                .ToLookup(u=>u.Area);
+        }
+        bool Check(string kind,string key,List<Use> plc,List<Use> app,ref int count) {
+            if(plc.Count==0 || app.Count==0) return false;
+            count++;
+            Details.AppendLine(kind+" "+key+" | 要確認\r\n  PLC "+Sample(plc)+"\r\n  APP "+Sample(app));
+            return true;
+        }
+        // Return true only if a one-sided key has possible evidence on the other side.
+        public bool InspectKey(string key,List<Use> plc,List<Use> app) {
+            if(app==null) return Check("MENTION_CHECK",key,plc,registered[key].ToList(),ref MentionChecks);
+            string area; long number;
+            bool valid=Location(key,out area,out number);
+            var covering=ranges[area].Where(u=>u.Address==key ||
+                (valid && u.Start<=number && number<=u.Last)).ToList();
+            if(app.Any(Writes)) {
+                // A string's first word is already in the exact group.
+                var writers=covering.Where(u=>u.Definite && Writes(u) && key.IndexOf('.')<0 &&
+                    (u.Kind=="RANGE" || u.Address!=key)).ToList();
+                if(plc!=null) writers.AddRange(plc.Where(Writes));
+                Check("WRITE_BOTH",key,writers,app.Where(Writes).ToList(),ref WriteBoth);
+            }
+            if(plc!=null) return false;
+            bool found=Check("MENTION_CHECK",key,mentions[key].ToList(),app,ref MentionChecks);
+            found|=Check("RANGE_CHECK",key,covering,app,ref RangeChecks);
+            found|=Check("INDEX_CHECK",key,indexed[area].ToList(),app,ref IndexChecks);
+            return found;
+        }
     }
     static Result Analyze(string ladder, string source) {
         var watch=Stopwatch.StartNew();
         if(String.IsNullOrWhiteSpace(ladder) && String.IsNullOrWhiteSpace(source)) throw new ArgumentException("SELECT_AT_LEAST_ONE_FOLDER");
         var r=new Result { Ladder=Inspect(ladder,true), App=Inspect(source,false) };
         var a=Group(r.Ladder); var b=Group(r.App);
+        var checks=new LadderChecks(r.Ladder,r.App);
+        string missing=" | PLC unparsed="+r.Ladder.Unknown+"; APP unresolved="+r.App.Unresolved;
         var cross=new StringBuilder(); var one=new StringBuilder(); var conflicts=new StringBuilder(); var relations=new StringBuilder();
         foreach (string key in a.Keys.Concat(b.Keys).Distinct(StringComparer.Ordinal).OrderBy(k=>k,StringComparer.Ordinal)) {
             List<Use> left,right;
             bool la=a.TryGetValue(key,out left), ap=b.TryGetValue(key,out right);
+            if(checks.InspectKey(key,left,right)) continue;
             if(la && ap) {
                 if(TypeConflict(left,right)) {
                     r.TypeChecks++;
@@ -1156,10 +1387,10 @@ static string BaseAddress(string key) {
                 }
             } else if(la) {
                 r.LadderOnly++;
-                if(r.LadderOnly<=100) one.AppendLine("LADDER_ONLY "+key+" | アプリ担当に、この番地を読む／書く箇所を確認\r\n  PLC "+Sample(left));
+                if(r.LadderOnly<=100) one.AppendLine("LADDER_ONLY "+key+missing+" | アプリ担当に、この番地を読む／書く箇所を確認\r\n  PLC "+Sample(left));
             } else {
                 r.AppOnly++;
-                if(r.AppOnly<=100) one.AppendLine("APP_ONLY "+key+" | PLC担当に、この番地の割当と該当ラダーを確認\r\n  APP "+Sample(right));
+                if(r.AppOnly<=100) one.AppendLine("APP_ONLY "+key+missing+" | PLC担当に、この番地の割当と該当ラダーを確認\r\n  APP "+Sample(right));
             }
         }
 var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringComparer.Ordinal).ToDictionary(x=>x.Key,x=>x.ToList(),StringComparer.Ordinal);
@@ -1181,12 +1412,17 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         outp.AppendLine("PULSAR 静的照合プローブ "+Version+" (検証用・製品版ではない)");
         outp.AppendLine("番地の表記一致・互換未確認");
         outp.AppendLine("接続先・型・幅・別名・実機挙動は未確認です。");
-        outp.AppendLine("DMの先頭ゼロだけを比較時に揃えます。その他の機器種の基数・別表記は推定しません。");
+        outp.AppendLine("機器種ごとに先頭ゼロを揃え、B・W は16進、DM 等は10進で比較します。ビットの繰上げは行いません。");
         outp.AppendLine("TYPE_CHECK は型の相違候補。BASE_CHECK は数字の基底が同じだけでビットと語は結びつけない。どちらも一致件数に含めません。");
         outp.AppendLine("上の候補を1件選び、相手に聞く質問と両側の根拠を確認してください。");
         outp.AppendLine(String.Format("MATCH={0}; LADDER_ONLY={1}; APP_ONLY={2}",r.Matches,r.LadderOnly,r.AppOnly));
         if(r.Matches==0) outp.AppendLine("接続していない証明ではありません");
         outp.AppendLine(String.Format("TYPE_CHECK={0}; BASE_CHECK={1}",r.TypeChecks,r.BaseChecks));
+        outp.AppendLine("MENTION_CHECK="+checks.MentionChecks+"; RANGE_CHECK="+checks.RangeChecks+"; INDEX_CHECK="+checks.IndexChecks);
+        outp.AppendLine("WRITE_BOTH="+checks.WriteBoth+" (両側に書込み元あり・誤りとは限りません)");
+        outp.AppendLine("HEADER="+r.Ladder.Headers+"; STRUCTURE="+r.Ladder.Structures);
+        foreach(string kind in new[]{"PLC_REF","MENTION","RANGE","INDEX"})
+            outp.AppendLine(kind+"="+r.Ladder.Uses.Count(u=>u.Kind==kind));
         Counts(outp,"PLC",r.Ladder); Counts(outp,"APP",r.App);
         outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
         outp.AppendLine("UNRESOLVED_PATHS="+r.App.UnresolvedPaths);
@@ -1199,7 +1435,8 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         }
         if(r.Ladder.Limited || r.App.Limited) outp.AppendLine("走査上限に到達。件数は一部です。対象フォルダを絞ってください。");
         if(r.Matches>200 || r.LadderOnly>100 || r.AppOnly>100) outp.AppendLine("明細は一致200件、片側各100件まで。番地ごとの根拠は先頭5参照まで。範囲を絞ると残りを表示できます。");
-        outp.AppendLine(); outp.Append(cross).Append(conflicts).Append(relations).Append(one);
+        outp.AppendLine(); outp.Append(cross).Append(conflicts).Append(relations).Append(checks.Details).Append(one);
+        foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
         foreach(var u in r.App.Uses) outp.AppendLine((u.Mode=="registered"?"REGISTERED ":"APP_REF ")+u.Address+" "+u.Anchor());
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
@@ -1224,7 +1461,7 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         }
         Console.OutputEncoding=new UTF8Encoding(false);
         if(args.Length==1 && args[0]=="--help") {
-            Console.WriteLine("PulsarProbeV4.exe --ladder <local folder path> --app <local folder path>  (one side may be omitted; no arguments opens GUI)");
+            Console.WriteLine("PulsarProbeV5.exe --ladder <local folder path> --app <local folder path>  (one side may be omitted; no arguments opens GUI)");
             return 0;
         }
         if(args.Length==1 && args[0]=="--version") { Console.WriteLine(Version); return 0; }
