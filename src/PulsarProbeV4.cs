@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static class PulsarProbe {
-    const string Version = "0.5.0-probe";
+    const string Version = "0.5.1-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -62,7 +62,6 @@ internal static class PulsarProbe {
         }
     }
     sealed class Result {
-        public int Matches, LadderOnly, AppOnly, TypeChecks, BaseChecks;
         public Side Ladder, App;
         public long Milliseconds;
         public string Report;
@@ -1300,7 +1299,7 @@ internal static class PulsarProbe {
     static string Sample(List<Use> uses) {
         return string.Join(" | ",uses.Take(5).Select(u=>u.Anchor()).ToArray()) + (uses.Count>5?" | +"+(uses.Count-5)+" refs":"");
     }
-static string BaseAddress(string key) {
+    static string BaseAddress(string key) {
         int dot=key.IndexOf('.');
         return dot<0?key:key.Substring(0,dot);
     }
@@ -1317,6 +1316,10 @@ static string BaseAddress(string key) {
         return (plc.Any(BitEvidence)&&app.Any(WholeEvidence)) ||
                (plc.Any(WholeEvidence)&&app.Any(BitEvidence));
     }
+    static bool HasCompatiblePair(List<Use> plc,List<Use> app) {
+        return (plc.Any(BitEvidence)&&app.Any(BitEvidence)) ||
+               (plc.Any(WholeEvidence)&&app.Any(WholeEvidence));
+    }
     static bool Writes(Use u) { return u.Mode=="write" || u.Mode=="both"; }
     static string VerifyQuestion(List<Use> plc,List<Use> app) {
         if(plc.Any(Writes) && app.Any(Writes))
@@ -1327,42 +1330,152 @@ static string BaseAddress(string key) {
             return " | PLC担当に確認：値を書き込む条件と値の型を、このPLC行で示せますか？";
         return " | アプリ担当に確認：書込み契機とデータの型を、この呼出し行で示せますか？";
     }
+    // Count a normalized address once in the union and once on each side that owns it.
+    sealed class ClassCounts {
+        static readonly string[] Names={"MATCH","TYPE_CHECK","BASE_CHECK","MENTION_CHECK","RANGE_CHECK",
+                                        "NO_DIRECT","LADDER_ONLY","APP_ONLY"};
+        readonly Dictionary<string,int> counts=Names.ToDictionary(k=>k,k=>0);
+        public int this[string key] { get { return counts[key]; } }
+        public void Add(string primary) { counts[primary]++; }
+        public string Report(string side,int addresses) {
+            int sum=counts.Values.Sum();
+            return "CLASS_TOTAL_"+side+"="+sum+"; addresses="+addresses+"; ok="+(sum==addresses?"YES":"NO")+
+                "; "+String.Join("; ",Names.Select(k=>k+"="+counts[k]));
+        }
+    }
+
+    // Only five examples are needed, even if a large module has many indexed operands.
+    sealed class PossibleLines {
+        readonly long number;
+        readonly List<Use> nearest=new List<Use>(5);
+        public int Count;
+        public PossibleLines(long target) { number=target; }
+        int Compare(Use a,Use b) {
+            bool above=a.Start>number;
+            if(above!=(b.Start>number)) return above?1:-1;
+            int cmp=above?a.Start.CompareTo(b.Start):b.Start.CompareTo(a.Start);
+            if(cmp==0) cmp=String.CompareOrdinal(a.RelativePath,b.RelativePath);
+            return cmp==0?a.Line.CompareTo(b.Line):cmp;
+        }
+        public void AddLine(Use[] operands,string key,bool valid) {
+            Use best=null;
+            foreach(var u in operands) {
+                if(!u.Indexed && !Covers(u,key,number,valid)) continue;
+                if(best==null || Compare(u,best)<0) best=u;
+            }
+            if(best==null) return;
+            Count++;
+            if(nearest.Count==5 && Compare(best,nearest[4])>=0) return;
+            int at=0;
+            while(at<nearest.Count && Compare(best,nearest[at])>=0) at++;
+            if(nearest.Count==5) nearest.RemoveAt(4);
+            nearest.Insert(at,best);
+        }
+        public void AppendTo(StringBuilder output) {
+            foreach(var u in nearest)
+                output.AppendLine("  PLC "+u.Anchor()+" start="+u.Address+" distance="+Math.Abs(number-u.Start)+
+                                  (u.Start>number?" (先頭番地が対象より大きい)":""));
+        }
+    }
+    static bool Covers(Use u,string key,long number,bool valid) {
+        // A string's first word already has its own direct PLC_REF.
+        if(u.Address==key) return u.Kind=="RANGE";
+        return valid && u.Start<=number && number<=u.Last;
+    }
+    static ILookup<string,Use> ByBase(Dictionary<string,List<Use>> groups) {
+        return groups.Values.SelectMany(x=>x).ToLookup(u=>BaseAddress(u.Address));
+    }
+    static List<Use> OtherShape(ILookup<string,Use> lookup,string key) {
+        string word=BaseAddress(key);
+        return lookup[word].Where(u=>(u.Address==word)!=(key==word)).ToList();
+    }
     sealed class LadderChecks {
-        readonly ILookup<string,Use> mentions,registered,indexed,ranges;
-        public int MentionChecks, RangeChecks, IndexChecks, WriteBoth;
+        readonly ILookup<string,Use> mentions,registered,ranges,plcBases,appBases;
+        readonly ILookup<string,Use[]> possible;
+        readonly string missing;
+        public readonly ClassCounts All=new ClassCounts(), Plc=new ClassCounts(), App=new ClassCounts();
+        public int WriteBoth;
         public readonly StringBuilder Details=new StringBuilder();
-        public LadderChecks(Side plc,Side app) {
-            mentions=plc.Uses.Where(u=>u.Kind=="MENTION"&&!u.Indexed).ToLookup(u=>u.Address);
-            registered=app.Uses.Where(u=>u.Mode=="registered").ToLookup(u=>u.Address);
-            indexed=plc.Uses.Where(u=>u.Indexed).ToLookup(u=>u.Area);
-            ranges=plc.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start))
-                .ToLookup(u=>u.Area);
+        public LadderChecks(Result r,Dictionary<string,List<Use>> plc,Dictionary<string,List<Use>> app) {
+            missing=" | PLC unparsed="+r.Ladder.Unknown+"; APP unresolved="+r.App.Unresolved;
+            plcBases=ByBase(plc); appBases=ByBase(app);
+            mentions=r.Ladder.Uses.Where(u=>u.Kind=="MENTION"&&!u.Indexed).ToLookup(u=>u.Address);
+            registered=r.App.Uses.Where(u=>u.Mode=="registered").ToLookup(u=>u.Address);
+            var spans=r.Ladder.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start));
+            ranges=spans.Where(u=>u.Definite).ToLookup(u=>u.Area);
+            possible=r.Ladder.Uses.Where(u=>u.Indexed).Concat(spans.Where(u=>!u.Definite))
+                .GroupBy(u=>new { u.Area,u.RelativePath,u.Line }).ToLookup(g=>g.Key.Area,g=>g.ToArray());
         }
-        bool Check(string kind,string key,List<Use> plc,List<Use> app,ref int count) {
-            if(plc.Count==0 || app.Count==0) return false;
-            count++;
-            Details.AppendLine(kind+" "+key+" | 要確認\r\n  PLC "+Sample(plc)+"\r\n  APP "+Sample(app));
-            return true;
+        void Evidence(string label,List<Use> uses) {
+            if(uses.Count!=0) Details.AppendLine("  "+label+" "+Sample(uses));
         }
-        // Return true only if a one-sided key has possible evidence on the other side.
-        public bool InspectKey(string key,List<Use> plc,List<Use> app) {
-            if(app==null) return Check("MENTION_CHECK",key,plc,registered[key].ToList(),ref MentionChecks);
+        public void InspectKey(string key,List<Use> plc,List<Use> app) {
+            bool la=plc!=null, ap=app!=null;
+            var plcOther=ap?OtherShape(plcBases,key):new List<Use>();
+            var appOther=la?OtherShape(appBases,key):new List<Use>();
+            var options=new List<string>();
+            if(la && ap) {
+                bool conflict=TypeConflict(plc,app);
+                if(!conflict || HasCompatiblePair(plc,app)) options.Add("MATCH");
+                if(conflict) options.Add("TYPE_CHECK");
+            }
+            if(plcOther.Count+appOther.Count>0) options.Add("BASE_CHECK");
+            if((ap && mentions.Contains(key)) || (la && registered.Contains(key))) options.Add("MENTION_CHECK");
+
             string area; long number;
             bool valid=Location(key,out area,out number);
-            var covering=ranges[area].Where(u=>u.Address==key ||
-                (valid && u.Start<=number && number<=u.Last)).ToList();
-            if(app.Any(Writes)) {
-                // A string's first word is already in the exact group.
-                var writers=covering.Where(u=>u.Definite && Writes(u) && key.IndexOf('.')<0 &&
-                    (u.Kind=="RANGE" || u.Address!=key)).ToList();
-                if(plc!=null) writers.AddRange(plc.Where(Writes));
-                Check("WRITE_BOTH",key,writers,app.Where(Writes).ToList(),ref WriteBoth);
+            var covering=new List<Use>();
+            var weak=new PossibleLines(number);
+            if(ap) {
+                foreach(var u in ranges[area]) if(Covers(u,key,number,valid)) covering.Add(u);
+                if(covering.Count>0) options.Add("RANGE_CHECK");
+                foreach(var line in possible[area]) {
+                    weak.AddLine(line,key,valid);
+                    if(options.Count>0 && weak.Count>0) break; // Only the secondary flag is needed.
+                }
+                if(weak.Count>0) options.Add("NO_DIRECT");
             }
-            if(plc!=null) return false;
-            bool found=Check("MENTION_CHECK",key,mentions[key].ToList(),app,ref MentionChecks);
-            found|=Check("RANGE_CHECK",key,covering,app,ref RangeChecks);
-            found|=Check("INDEX_CHECK",key,indexed[area].ToList(),app,ref IndexChecks);
-            return found;
+            if(options.Count==0) options.Add(la?"LADDER_ONLY":"APP_ONLY");
+            string primary=options[0];
+            All.Add(primary);
+            if(la) Plc.Add(primary);
+            if(ap) App.Add(primary);
+            Details.Append(primary+" "+key);
+            if(options.Count>1) Details.Append(" also="+String.Join(",",options.Skip(1)));
+            switch(primary) {
+                case "MATCH": Details.AppendLine(VerifyQuestion(plc,app)); break;
+                case "TYPE_CHECK":
+                    Details.AppendLine(" | PLC担当とアプリ担当に確認：語全体とビット指定のどちらが契約ですか？"); break;
+                case "BASE_CHECK":
+                    Details.AppendLine(" | PLC担当とアプリ担当に確認：同じ基底のどのビットを読み書きし、どの範囲を更新してよいですか？"); break;
+                case "NO_DIRECT":
+                    if(app.All(u=>u.Mode=="read")) Details.Append(" app=read-only-here");
+                    else if(app.All(Writes)) Details.Append(" app=write-only-here");
+                    Details.AppendLine(" | 直接の相手は読めた範囲で見つかりません。届く可能性のある行が "+weak.Count+" 件あります");
+                    weak.AppendTo(Details);
+                    break;
+                case "LADDER_ONLY":
+                    Details.AppendLine(missing+" | アプリ担当に、この番地を読む／書く箇所を確認"); break;
+                case "APP_ONLY":
+                    Details.AppendLine(missing+" | PLC担当に、この番地の割当と該当ラダーを確認"); break;
+                default: Details.AppendLine(" | 要確認"); break;
+            }
+            if(ap) Evidence("APP",app);
+            if(la) Evidence("PLC",plc);
+            Evidence("PLC base",plcOther);
+            Evidence("APP base",appOther);
+            if(ap && mentions.Contains(key)) Evidence("PLC",mentions[key].ToList());
+            if(la && registered.Contains(key)) Evidence("APP",registered[key].ToList());
+            Evidence("PLC",covering);
+
+            if(!ap || !app.Any(Writes)) return;
+            var writers=covering.Where(u=>Writes(u) && key.IndexOf('.')<0).ToList();
+            if(la) writers.AddRange(plc.Where(Writes));
+            if(writers.Count==0) return;
+            WriteBoth++;
+            Details.AppendLine("WRITE_BOTH "+key+" | 要確認");
+            Evidence("PLC",writers);
+            Evidence("APP",app.Where(Writes).ToList());
         }
     }
     static Result Analyze(string ladder, string source) {
@@ -1370,55 +1483,31 @@ static string BaseAddress(string key) {
         if(String.IsNullOrWhiteSpace(ladder) && String.IsNullOrWhiteSpace(source)) throw new ArgumentException("SELECT_AT_LEAST_ONE_FOLDER");
         var r=new Result { Ladder=Inspect(ladder,true), App=Inspect(source,false) };
         var a=Group(r.Ladder); var b=Group(r.App);
-        var checks=new LadderChecks(r.Ladder,r.App);
-        string missing=" | PLC unparsed="+r.Ladder.Unknown+"; APP unresolved="+r.App.Unresolved;
-        var cross=new StringBuilder(); var one=new StringBuilder(); var conflicts=new StringBuilder(); var relations=new StringBuilder();
-        foreach (string key in a.Keys.Concat(b.Keys).Distinct(StringComparer.Ordinal).OrderBy(k=>k,StringComparer.Ordinal)) {
+        var checks=new LadderChecks(r,a,b);
+        var registered=new HashSet<string>(r.App.Uses.Where(u=>u.Mode=="registered").Select(u=>u.Address));
+        var remaining=a.Keys.Except(b.Keys).OrderByDescending(registered.Contains).ThenBy(k=>k,StringComparer.Ordinal);
+        foreach(string key in b.Keys.OrderBy(k=>k,StringComparer.Ordinal).Concat(remaining)) {
             List<Use> left,right;
-            bool la=a.TryGetValue(key,out left), ap=b.TryGetValue(key,out right);
-            if(checks.InspectKey(key,left,right)) continue;
-            if(la && ap) {
-                if(TypeConflict(left,right)) {
-                    r.TypeChecks++;
-                    if(r.TypeChecks<=100) conflicts.AppendLine("TYPE_CHECK "+key+" | PLC担当とアプリ担当に確認：語全体とビット指定のどちらが契約ですか？\r\n  PLC "+Sample(left)+"\r\n  APP "+Sample(right));
-                } else {
-                    r.Matches++;
-                    if(r.Matches<=200) cross.AppendLine("MATCH "+key+VerifyQuestion(left,right)+"\r\n  PLC "+Sample(left)+"\r\n  APP "+Sample(right));
-                }
-            } else if(la) {
-                r.LadderOnly++;
-                if(r.LadderOnly<=100) one.AppendLine("LADDER_ONLY "+key+missing+" | アプリ担当に、この番地を読む／書く箇所を確認\r\n  PLC "+Sample(left));
-            } else {
-                r.AppOnly++;
-                if(r.AppOnly<=100) one.AppendLine("APP_ONLY "+key+missing+" | PLC担当に、この番地の割当と該当ラダーを確認\r\n  APP "+Sample(right));
-            }
+            a.TryGetValue(key,out left); b.TryGetValue(key,out right);
+            checks.InspectKey(key,left,right);
         }
-var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringComparer.Ordinal).ToDictionary(x=>x.Key,x=>x.ToList(),StringComparer.Ordinal);
-        var appBases=b.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringComparer.Ordinal).ToDictionary(x=>x.Key,x=>x.ToList(),StringComparer.Ordinal);
-        foreach(string baseKey in plcBases.Keys.Intersect(appBases.Keys,StringComparer.Ordinal).OrderBy(k=>k,StringComparer.Ordinal)) {
-            List<Use> plc=plcBases[baseKey], app=appBases[baseKey];
-            var plcBare=plc.Where(x=>x.Address==baseKey).ToList();
-            var appBare=app.Where(x=>x.Address==baseKey).ToList();
-            var plcBits=plc.Where(x=>x.Address!=baseKey).ToList();
-            var appBits=app.Where(x=>x.Address!=baseKey).ToList();
-            var plcEdges=new List<Use>(); var appEdges=new List<Use>();
-            if(plcBare.Count>0 && appBits.Count>0) { plcEdges.AddRange(plcBare); appEdges.AddRange(appBits); }
-            if(plcBits.Count>0 && appBare.Count>0) { plcEdges.AddRange(plcBits); appEdges.AddRange(appBare); }
-            if(plcEdges.Count==0) continue;
-            r.BaseChecks++;
-            if(r.BaseChecks<=100) relations.AppendLine("BASE_CHECK "+baseKey+" | PLC担当とアプリ担当に確認：ベースが同じでも語とビットは別。PLCはどのビットを読み書きし、アプリはどの範囲を更新してよいですか？\r\n  PLC "+Sample(plcEdges)+"\r\n  APP "+Sample(appEdges));
-        }
+        var total=checks.All;
         var outp=new StringBuilder();
         outp.AppendLine("PULSAR 静的照合プローブ "+Version+" (検証用・製品版ではない)");
         outp.AppendLine("番地の表記一致・互換未確認");
         outp.AppendLine("接続先・型・幅・別名・実機挙動は未確認です。");
         outp.AppendLine("機器種ごとに先頭ゼロを揃え、B・W は16進、DM 等は10進で比較します。ビットの繰上げは行いません。");
-        outp.AppendLine("TYPE_CHECK は型の相違候補。BASE_CHECK は数字の基底が同じだけでビットと語は結びつけない。どちらも一致件数に含めません。");
+        outp.AppendLine("型の相違候補は TYPE_CHECK、語とビットの基底だけが同じ場合は BASE_CHECK。also= は主分類の件数に含めません。");
+        outp.AppendLine("補足欄 also= の NO_DIRECT は、主分類の根拠に加えて修飾や可変長の候補もあることを示します。");
         outp.AppendLine("上の候補を1件選び、相手に聞く質問と両側の根拠を確認してください。");
-        outp.AppendLine(String.Format("MATCH={0}; LADDER_ONLY={1}; APP_ONLY={2}",r.Matches,r.LadderOnly,r.AppOnly));
-        if(r.Matches==0) outp.AppendLine("接続していない証明ではありません");
-        outp.AppendLine(String.Format("TYPE_CHECK={0}; BASE_CHECK={1}",r.TypeChecks,r.BaseChecks));
-        outp.AppendLine("MENTION_CHECK="+checks.MentionChecks+"; RANGE_CHECK="+checks.RangeChecks+"; INDEX_CHECK="+checks.IndexChecks);
+        outp.AppendLine(String.Format("MATCH={0}; LADDER_ONLY={1}; APP_ONLY={2}",total["MATCH"],total["LADDER_ONLY"],total["APP_ONLY"]));
+        if(total["MATCH"]==0) outp.AppendLine("接続していない証明ではありません");
+        outp.AppendLine(String.Format("TYPE_CHECK={0}; BASE_CHECK={1}",total["TYPE_CHECK"],total["BASE_CHECK"]));
+        outp.AppendLine("MENTION_CHECK="+total["MENTION_CHECK"]+"; RANGE_CHECK="+total["RANGE_CHECK"]);
+        outp.AppendLine("NO_DIRECT="+total["NO_DIRECT"]);
+        outp.AppendLine(checks.Plc.Report("PLC",a.Count));
+        outp.AppendLine(checks.App.Report("APP",b.Count));
+        if(total["NO_DIRECT"]>0) outp.AppendLine("近いことは対応の証明ではありません。");
         outp.AppendLine("WRITE_BOTH="+checks.WriteBoth+" (両側に書込み元あり・誤りとは限りません)");
         outp.AppendLine("HEADER="+r.Ladder.Headers+"; STRUCTURE="+r.Ladder.Structures);
         foreach(string kind in new[]{"PLC_REF","MENTION","RANGE","INDEX"})
@@ -1434,10 +1523,9 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
             if(b.Count==0) outp.AppendLine("アプリ担当への質問：PLC通信の呼び出しを含むC#/VB.NETフォルダと、番地を指定する行はどれですか？");
         }
         if(r.Ladder.Limited || r.App.Limited) outp.AppendLine("走査上限に到達。件数は一部です。対象フォルダを絞ってください。");
-        if(r.Matches>200 || r.LadderOnly>100 || r.AppOnly>100) outp.AppendLine("明細は一致200件、片側各100件まで。番地ごとの根拠は先頭5参照まで。範囲を絞ると残りを表示できます。");
-        outp.AppendLine(); outp.Append(cross).Append(conflicts).Append(relations).Append(checks.Details).Append(one);
-        foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
+        outp.AppendLine().Append(checks.Details);
         foreach(var u in r.App.Uses) outp.AppendLine((u.Mode=="registered"?"REGISTERED ":"APP_REF ")+u.Address+" "+u.Anchor());
+        foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");
