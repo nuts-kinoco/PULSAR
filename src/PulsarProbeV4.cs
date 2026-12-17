@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static class PulsarProbe {
-    const string Version = "0.3.0-probe";
+    const string Version = "0.4.0-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -38,6 +38,14 @@ internal static class PulsarProbe {
         public int Candidates, Parsed, Unsupported, Unresolved, Unknown, Skipped, IgnoredDirs, Dirs;
         public long Bytes;
         public bool Limited;
+        public readonly Dictionary<string,int> Reasons=new Dictionary<string,int>();
+        public void UnknownCall(string reason,string file,int line,string mode,string hint) {
+            Unresolved++;
+            if(!Reasons.ContainsKey(reason)) Reasons[reason]=0;
+            Reasons[reason]++;
+            Notice("UNRESOLVED_"+reason,file,line);
+            if(hint.Length!=0 || mode=="registered") Notice("CALL_DETAIL",file+":"+line+" "+mode+hint,0);
+        }
         public void Notice(string status, string name, int line) {
             if (Notices.Count < 80) Notices.Add(status + " " + name + (line > 0 ? ":" + line : ""));
         }
@@ -142,7 +150,7 @@ internal static class PulsarProbe {
               catch(UnauthorizedAccessException) { s.Skipped++; s.Notice("UNREADABLE_DIRECTORY",d==root?".":Relative(root,d),0); }
         }
         if(vbSources.Count!=0) {
-            var vbWorld=new VbWorld(vbSources);
+            var vbWorld=new VbWorld(vbSources,s);
             foreach(var item in vbSources) {
                 try {
                     bool ok=ParseApp(item.Content,item.Relative,s,true,vbWorld,item);
@@ -182,15 +190,25 @@ internal static class PulsarProbe {
         s.Unknown+=bad;
         return recognized;
     }
-    static bool ParseApp(string src,string rel,Side s,bool vb,VbWorld world,VbInput vf) {
-        bool recognized=false; bool block=false, verbatim=false, vbXml=false; int n=0, rawQuoteCount=0;
+    // Keep the code mask aligned with the original text, including physical newlines.
+    sealed class Statement {
+        public string Text, Code, File, Owner, Method;
+        public int Line;
+        public int At(int offset) {
+            int n=Line;
+            for(int i=0;i<offset;i++) if(Text[i]=='\n') n++;
+            return n;
+        }
+        public string Anchor() { return File+":"+Line; }
+    }
+    static readonly Regex ContinueLine=Rx(@"(?:^|\s)_\s*$");
+    static IEnumerable<Statement> Statements(string src,string rel,bool vb,Side side) {
+        bool block=false, verbatim=false, vbXml=false;
+        int n=0, rawQuoteCount=0, start=1, depth=0;
+        var body=new StringBuilder(); var masked=new StringBuilder();
         foreach(string line in Lines(src)) {
             n++;
-            if(vb && (vbXml || VbXml.IsMatch(line))) {
-                vbXml=line.IndexOf("</",StringComparison.Ordinal)<0 && line.IndexOf("/>",StringComparison.Ordinal)<0;
-                s.Unknown++; s.Notice("UNSUPPORTED_VB_XML_LITERAL",rel,n); continue;
-            }
-            char[] mask=line.ToCharArray();
+            char[] mask=line.ToCharArray(), clean=line.ToCharArray();
             bool quote=false, character=false;
             for(int i=0;i<line.Length;i++) {
                 char c=line[i], next=i+1<line.Length?line[i+1]:'\0';
@@ -203,8 +221,8 @@ internal static class PulsarProbe {
                         i+=run-1;
                     }
                 } else if(block) {
-                    mask[i]=' ';
-                    if(c=='*' && next=='/') { mask[++i]=' '; block=false; }
+                    mask[i]=clean[i]=' ';
+                    if(c=='*' && next=='/') { i++; mask[i]=clean[i]=' '; block=false; }
                 } else if(verbatim || quote || character) {
                     mask[i]=' ';
                     if((verbatim || vb) && c=='"' && next=='"') mask[++i]=' ';
@@ -214,10 +232,10 @@ internal static class PulsarProbe {
                 } else if((vb && (c=='\'' || (c=='R' || c=='r') && i+3<=line.Length && String.Compare(line,i,"Rem",0,3,StringComparison.OrdinalIgnoreCase)==0 &&
                            (i+3==line.Length || Char.IsWhiteSpace(line[i+3])) && (i==0 || Char.IsWhiteSpace(line[i-1]) || line[i-1]==':'))) ||
                           (!vb && c=='/' && next=='/')) {
-                    for(int j=i;j<line.Length;j++) mask[j]=' ';
+                    for(int j=i;j<line.Length;j++) mask[j]=clean[j]=' ';
                     break;
                 } else if(!vb && c=='/' && next=='*') {
-                    mask[i]=' '; mask[++i]=' '; block=true;
+                    mask[i]=clean[i]=' '; i++; mask[i]=clean[i]=' '; block=true;
                 } else if(!vb && c=='@' && next=='"') {
                     mask[i]=' '; mask[++i]=' '; verbatim=true;
                 } else if(c=='"') {
@@ -231,37 +249,104 @@ internal static class PulsarProbe {
                 } else if(!vb && c=='\'') { mask[i]=' '; character=true; }
             }
             string code=new string(mask);
-            foreach(Match m in (vb?VbAny:Call).Matches(code)) {
-                string prefix=code.Substring(0,m.Index);
-                string tr=prefix.TrimEnd();
-                if(vb && VbDeclare.IsMatch(prefix)) continue;
-                if(!vb && !tr.EndsWith(".",StringComparison.Ordinal) && CsDeclare.IsMatch(prefix) && !tr.Contains("=")) continue;
+            if(vb && (vbXml || VbXml.IsMatch(code))) {
+                vbXml=code.IndexOf("</",StringComparison.Ordinal)<0 && code.IndexOf("/>",StringComparison.Ordinal)<0;
+                side.Unknown++; side.Notice("UNSUPPORTED_VB_XML_LITERAL",rel,n); continue;
+            }
+            if(body.Length==0) start=n;
+            bool more=vb && ContinueLine.IsMatch(code) && new string(clean).TrimEnd().EndsWith("_");
+            if(more) {
+                int at=code.LastIndexOf('_'); clean[at]=mask[at]=' ';
+            }
+            body.Append(clean); masked.Append(mask);
+            foreach(char c in mask) {
+                if(c=='(' || vb && c=='{') depth++;
+                if(c==')' || vb && c=='}') depth=Math.Max(0,depth-1);
+            }
+            if((more || depth>0) && body.Length<131072) {
+                body.Append('\n'); masked.Append('\n'); continue;
+            }
+            if(masked.Length>0 && !String.IsNullOrWhiteSpace(masked.ToString()))
+                yield return new Statement { Text=body.ToString(),Code=masked.ToString(),File=rel,Line=start };
+            body.Clear(); masked.Clear(); depth=0;
+        }
+        if(body.Length>0) yield return new Statement { Text=body.ToString(),Code=masked.ToString(),File=rel,Line=start };
+    }
+    static readonly Regex Invocation=Rx(@"\b(\w+)\s*(?:(?:\(\s*Of\s+[\w.,\s]+\)|<[\w.,\s]+>)\s*)?\(");
+    static readonly Regex NamedArgument=Rx(@"^\w+\s*:\s*=?\s*");
+    static readonly Regex Control=Rx(@"^(?:If|ElseIf|While|Until|Case|Select|For|Return|Not|And|Or|AndAlso|OrElse|Switch|When|Using|Catch|SyncLock|Throw|typeof|nameof|sizeof)$");
+    static readonly Regex Generic=Rx(@"^(?:Read|Write)(?:Async)?$");
+    static readonly Regex TextApi=Rx(@"^(?:Read|Write)Text$");
+    static readonly Regex GenericHint=Rx(@"\b\w*(?:Device|Memory|DevType|Area)\w*\.|\b(?:DM|MR)[0-9]+\b");
+    static bool Declaration(Statement st,Match m,bool vb) {
+        string prefix=st.Code.Substring(0,m.Index);
+        if(vb) return VbDeclare.IsMatch(prefix);
+        int cut=prefix.LastIndexOfAny(new[]{'{','}',';'});
+        prefix=prefix.Substring(cut+1).TrimEnd();
+        return !prefix.EndsWith(".") && CsDeclare.IsMatch(prefix) && !prefix.Contains("=") && !prefix.EndsWith("new");
+    }
+    // Split only at this invocation's argument depth. Nested calls are scanned separately.
+    static List<string> Arguments(Statement st,int start,out int end) {
+        int depth=0;
+        var result=new List<string>();
+        for(int i=start;i<st.Code.Length;i++) {
+            char c=st.Code[i];
+            if(c==')' && depth==0) {
+                string last=st.Text.Substring(start,i-start).Trim();
+                if(last.Length>0 || result.Count>0) result.Add(last);
+                end=i+1; return result;
+            }
+            if(c=='(' || c=='{' || c=='[') depth++;
+            if(c==')' || c=='}' || c==']') depth--;
+            if(c==',' && depth==0) {
+                result.Add(st.Text.Substring(start,i-start).Trim()); start=i+1;
+            }
+        }
+        end=st.Code.Length; return null;
+    }
+    static string Unwrap(string arg) {
+        arg=arg.Trim();
+        for(int i=0;i<24 && arg.Length>=2 && arg[0]=='(' && arg[arg.Length-1]==')';i++)
+            arg=arg.Substring(1,arg.Length-2).Trim();
+        return arg;
+    }
+    static string Qualified(string arg) {
+        return Regex.Replace(Unwrap(arg),@"\s*\.\s*",".");
+    }
+    static bool DeviceArg(string arg) {
+        return KeyenceDeviceMember.IsMatch(Qualified(NamedArgument.Replace(arg,"")));
+    }
+    static bool ParseApp(string src,string rel,Side s,bool vb,VbWorld world,VbInput vf) {
+        bool recognized=false;
+        foreach(var st in vb?vf.Body:Statements(src,rel,false,s)) {
+            foreach(Match m in Invocation.Matches(st.Code)) {
                 string name=m.Groups[1].Value;
-                string tail=line.Substring(m.Index+m.Length);
-                bool generic=name.Equals("Read",StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("Write",StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("ReadAsync",StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("WriteAsync",StringComparison.OrdinalIgnoreCase);
-                bool providerText=name.Equals("ReadText",StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("WriteText",StringComparison.OrdinalIgnoreCase);
-                    var arg=DeviceArgument.Match(tail);
-                    if(vb && (!arg.Success || generic || providerText)) {
-                        string trace;
-                        string found=world.ResolveCall(tail,vf,n,out trace);
-                        if(found!=null && (!providerText || trace.IndexOf("keyence-qualified-device",StringComparison.Ordinal)>=0)) {
-                        recognized=true;
-                        s.Add(found,name.StartsWith("Read",StringComparison.OrdinalIgnoreCase)?"read":"write",rel,n,name+trace);
-                        continue;
-                    }
-                    if(generic && !Regex.IsMatch(tail,@"\b\w*(?:Device|Memory|DevType|Area)\w*\.|\b(?:DM|MR)[0-9]+\b",RegexOptions.IgnoreCase)) continue;
+                if((Control.IsMatch(name) && !st.Code.Substring(0,m.Index).TrimEnd().EndsWith(".")) || Declaration(st,m,vb)) continue;
+                bool known=(vb?VbAny:Call).IsMatch(name+"(");
+                int first=m.Index+m.Length,end;
+                var args=Arguments(st,first,out end);
+                bool qualified=args!=null && args.Any(DeviceArg);
+                if(qualified && !vb && VbAny.IsMatch(name+"(")) known=true;
+                if(!known && !qualified) continue;
+                string mode=!known?"registered":name.StartsWith("Read",StringComparison.OrdinalIgnoreCase)?"read":"write";
+                int n=st.At(m.Index);
+                string tail=st.Text.Substring(first,end-first);
+                var arg=DeviceArgument.Match(tail);
+                if(qualified && args.Any(a=>NamedArgument.IsMatch(a))) {
+                    s.UnknownCall("UNSUPPORTED_ARGUMENTS",rel,n,mode,"");
+                } else if(known && arg.Success && !Generic.IsMatch(name) && !TextApi.IsMatch(name)) {
+                    string text=arg.Groups[1].Value;
+                    s.Add(text,mode,rel,n,name+(Canon(text)!=text.ToUpperInvariant()?" raw="+text:""));
+                } else if(vb) {
+                    if(!world.Resolve(st,n,args,mode,name,s,qualified)) continue;
+                } else {
+                    var member=qualified && args.Count>=2?KeyenceDeviceMember.Match(Qualified(args[0])):Match.Empty;
+                    if(member.Success && !args.Skip(1).Any(a=>KeyenceDeviceMember.IsMatch(Qualified(a))) &&
+                        Regex.IsMatch(args[1],"^(?:\"[0-9]+\"|[0-9]+)$"))
+                        s.Add(member.Groups[1].Value+args[1].Trim('"'),mode,rel,n,name+" keyence-qualified-device");
+                    else s.UnknownCall("NON_CONSTANT_BASE",rel,n,mode,"");
                 }
                 recognized=true;
-                if(!arg.Success || generic || providerText) {
-                    s.Unresolved++; s.Notice("UNRESOLVED_DYNAMIC_OR_MULTILINE_APP_ARGUMENT",rel,n);
-                    continue;
-                }
-                string text=arg.Groups[1].Value;
-                s.Add(text,name.StartsWith("Read",StringComparison.OrdinalIgnoreCase)?"read":"write",rel,n,name+(Canon(text)!=text.ToUpperInvariant()?" raw="+text:""));
             }
         }
         return recognized;
@@ -274,9 +359,8 @@ internal static class PulsarProbe {
     static readonly Regex VbConst=Rx(@"^\s*((?:(?:Public|Private|Protected|Friend|Shadows)\s+)*)Const\s+([A-Z_]\w*)(?:\s+As\s+[A-Z_]\w*(?:\.[A-Z_]\w*)*)?\s*=\s*(.+)$");
     static readonly Regex VbVar=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|ReadOnly|Shadows)\s+)*(?:Dim|Static)\s+([A-Z_]\w*)\b");
     static readonly Regex ParamName=Rx(@"\b([A-Z_]\w*)\s+As\s+[A-Z_]\w*");
-// Offline syntax adapter for a published communication-library family. The qualified
-        // source spelling is evidence, not proof that the referenced library or PLC is present.
-        static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM)$");
+    // The qualified source spelling does not prove that the library or PLC is present.
+    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM)$");
     static readonly Regex KnownKind=Rx(@"^(?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z|D|M|X|Y)$");
     static readonly Regex Enumish=Rx(@"(?:Device|DevType|Memory|Area|PLC|KV|Register)");
     static readonly Regex VbMember=Rx(@"^\s*([A-Z_]\w*)\s*(?:=\s*([A-Z_]\w*|\d+))?\s*$");
@@ -293,11 +377,12 @@ internal static class PulsarProbe {
     }
     sealed class VbInput {
         public readonly string Content,Relative;
-        public string[] Owner,Method;
+        public List<Statement> Body;
         public VbInput(string v,string name) { Content=v; Relative=name; }
     }
     sealed class VbAtom {
-        public string Name,Owner,Value,File,Method,Kind;
+        public string Name,Owner,Value,File,Method,Kind,Type;
+        public Statement Site;
         public int Line;
         public bool Private;
         public string Anchor() { return File+":"+Line; }
@@ -306,15 +391,13 @@ internal static class PulsarProbe {
         readonly List<VbAtom> definitions=new List<VbAtom>();
         readonly Dictionary<string,HashSet<string>> shadows=new Dictionary<string,HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> enumTypes=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        public VbWorld(IEnumerable<VbInput> sources) {
+        public VbWorld(List<VbInput> sources,Side side) {
             foreach(var v in sources) {
-                var lines=Lines(v.Content);
-                v.Owner=new string[lines.Length]; v.Method=new string[lines.Length];
                 var owners=new List<string>(); var kinds=new List<string>(); string method="";
-                for(int k=0;k<lines.Length;k++) {
-                    string raw=lines[k], part=raw;
-                    int comment=part.IndexOf('\'');
-                    if(comment>=0) part=part.Substring(0,comment);
+                v.Body=Statements(v.Content,v.Relative,true,side).ToList();
+                foreach(var st in v.Body) {
+                    int k=st.Line-1;
+                    string part=st.Text;
                     if(VbMethodEnd.IsMatch(part)) method="";
                     var end=VbContainerEnd.Match(part);
                     if(end.Success && owners.Count>0 && Eq(end.Groups[1].Value,kinds[kinds.Count-1])) {
@@ -331,7 +414,7 @@ internal static class PulsarProbe {
                         method=meth.Groups[2].Value+"@"+(k+1);
                         foreach(Match pr in ParamName.Matches(part)) Shadow(v.Relative,owner,method,pr.Groups[1].Value);
                     }
-                    v.Owner[k]=owner; v.Method[k]=method;
+                    st.Owner=owner; st.Method=method;
                     var cons=VbConst.Match(part);
                     var var=VbVar.Match(part);
                     if(owner.Length==0) continue;
@@ -340,11 +423,11 @@ internal static class PulsarProbe {
                         continue;
                     }
                     if(cons.Success) {
-                        // Only container-level constants are resolved. Local constants can shadow them.
+                        // Local constants are indexed with their routine's single assignments.
                         if(method.Length!=0) { Shadow(v.Relative,owner,method,cons.Groups[2].Value); continue; }
                         string value=cons.Groups[3].Value.Trim();
                         definitions.Add(new VbAtom { Name=cons.Groups[2].Value, Owner=owner, Line=k+1,
-                            File=v.Relative, Value=value, Kind="Const", Method=method,
+                            File=v.Relative, Value=value, Kind="Const", Method=method, Site=st, Type=DeclaredType(part),
                             Private=Regex.IsMatch(cons.Groups[1].Value,@"\b(?:Private|Protected)\b",RegexOptions.IgnoreCase) });
                     } else if(kinds.Count>0 && Eq(kinds[kinds.Count-1],"Enum") && !cls.Success && !end.Success) {
                         var member=VbMember.Match(part);
@@ -352,7 +435,10 @@ internal static class PulsarProbe {
                             Line=k+1, File=v.Relative, Value=member.Groups[2].Value, Kind="Enum", Method="" });
                     }
                 }
+                Index(v);
             }
+            foreach(var fn in routines) callers[fn.Name]=new List<Caller>();
+            foreach(var v in sources) IndexCalls(v);
         }
         static bool Eq(string a,string b) {return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
         static bool OwnerMatch(string full,string suffix) {
@@ -376,19 +462,6 @@ internal static class PulsarProbe {
             return definitions.Where(d=>Eq(d.Name,member) && d.Kind==kind &&
                 (dot<0? Eq(d.Owner,owner) : OwnerMatch(d.Owner,prefix)) &&
                 (!d.Private || Eq(d.Owner,owner) && Eq(d.File,file))).Take(2).ToArray();
-        }
-        string Atom(string expr,string owner,string method,string file,List<string> trace,int depth) {
-            if(depth>=5) return null;
-            var literal=LiteralAtom.Match(expr);
-            if(literal.Success) return literal.Groups[1].Value;
-            if(DecimalDigits.IsMatch(expr)) return expr;
-            if(!VbRef.IsMatch(expr)) return null;
-            var rows=Find(expr,owner,method,file,"Const");
-            if(rows.Length!=1) return null;
-            var row=rows[0];
-            var val=Atom(row.Value,row.Owner,row.Method,row.File,trace,depth+1);
-            if(val!=null) trace.Insert(0,row.Anchor());
-            return val;
         }
         string Kind(string expr,string owner,string method,string file,List<string> trace,int depth) {
             if(depth>=5 || !VbRef.IsMatch(expr)) return null;
@@ -417,7 +490,7 @@ internal static class PulsarProbe {
                 }
                 return null;
             }
-if(typeCount==0 && !Shadowed(file,owner,method,expr.Split('.')[0]) &&
+            if(typeCount==0 && !Shadowed(file,owner,method,expr.Split('.')[0]) &&
                !Shadowed(file,owner,method,"DATABUILDERAXLibLB") &&
                !Shadowed(file,owner,method,"DATABUILDERAXLib")) {
                 var provider=KeyenceDeviceMember.Match(expr);
@@ -434,53 +507,516 @@ if(typeCount==0 && !Shadowed(file,owner,method,expr.Split('.')[0]) &&
             }
             return null;
         }
-        static List<string> Args(string text) {
-            var output=new List<string>();
-            bool quoted=false;
-            int nest=0,start=0;
-            for(int i=0;i<text.Length;i++) {
-                char c=text[i];
-                if(c=='"') {
-                    if(quoted && i+1<text.Length && text[i+1]=='"') i++;
-                    else quoted=!quoted;
+        // Index writes and callers before resolving any use, including writes after it.
+        const string Id=@"[A-Z_]\w*";
+        const string PathId=Id+@"(?:\."+Id+@")*";
+        static readonly Regex Field=Rx(@"^\s*(?:(?:Private|Protected|Public|Friend|Shared|ReadOnly|Dim|Shadows|Static)\s+)+("+Id+@")\s*(?:\(\s*\))?\s*(?:As\b[^=]*)?(?:=\s*([\s\S]+))?$");
+        static readonly Regex GroupedFields=Rx(@"^\s*(?:(?:Public|Private|Friend|Dim|ReadOnly)\s+)+("+Id+@"(?:\s+As\s+"+PathId+@")?(?:\s*,\s*"+Id+@"(?:\s+As\s+"+PathId+@")?)+)\s*$");
+        static readonly Regex Local=Rx(@"^\s*(?:Dim|Const)\s+("+Id+@")\s*(?:As\b[^=]*)?(?:=\s*([\s\S]+))?$");
+        static readonly Regex Assignment=Rx(@"(?:^|:|\bThen\s+|\bElse\s+)\s*(?:Let\s+)?("+PathId+@")\s*([+\-*/\\&^]?=)\s*");
+        static readonly Regex ArrayWrite=Rx(@"(?:^|:|\bThen\s+|\bElse\s+)\s*(?:ReDim\s+(?:Preserve\s+)?|Erase\s+)("+PathId+@")|(?:^|:|\bThen\s+|\bElse\s+)\s*("+PathId+@")\s*\([^)]*\)(?:\."+Id+@")?\s*(?:[+\-*/&]?=)");
+        static readonly Regex Formal=Rx(@"^(?:ByVal\s+)?("+Id+@")(?:\s+As\s+("+PathId+@"))?$");
+        static readonly Regex TypeName=Rx(@"\bAs\s+(?:New\s+)?("+PathId+@")\b");
+        static string DeclaredType(string decl) {
+            return TypeName.Match(decl.Split('=')[0]).Groups[1].Value;
+        }
+        static readonly Regex SimpleCopy=Rx(@"^\s*(?:Me\.)?("+Id+@")\s*=\s*("+Id+@")\s*$");
+        static readonly Regex LoopStart=Rx(@"^\s*For\s+("+Id+@")(?:\s+As\s+Integer)?\s*=\s*([\s\S]+?)\s+To\s+([\s\S]+?)\s*$");
+        static readonly Regex IfStart=Rx(@"^\s*(If|ElseIf)\s+([\s\S]*?)\s+Then\s*$");
+        static readonly Regex TableRef=Rx(@"^("+PathId+@")\s*\(\s*("+Id+@")\s*\)\.("+Id+@")$");
+        static readonly Regex Initializer=Rx(@"^New\s+("+PathId+@")\s*\(\s*\)\s*\{([\s\S]*)\}\s*$");
+        static readonly Regex Element=Rx(@"\G\s*New\s+("+PathId+@")\s*\(");
+        static readonly Regex Predicate=Rx(@"^([\s\S]+?)\s*(<>|=)\s*(""[^""]*""|True|False)$");
+        static readonly Regex SimpleValue=Rx(@"^(?:""(?:[^""]|"""")*""|True|False|-?[0-9]+)$");
+        static readonly Regex NumberCast=Rx(@"^(?:(?:System\.)?Convert\.ToInt32|CInt)\s*\(([\s\S]*)\)$");
+        static readonly Regex AsText=Rx(@"^([\s\S]+)\.ToString\s*\(\s*\)$");
+        static readonly StringComparer CI=StringComparer.OrdinalIgnoreCase;
+        static string Last(string id) { return id.Substring(id.LastIndexOf('.')+1); }
+        sealed class Write {
+            public Statement Site;
+            public string Value,Target;
+            public int Offset;
+        }
+        sealed class Caller {
+            public Statement Site;
+            public List<string> Args;
+            public int Line;
+            public bool Bound;
+        }
+        sealed class Routine {
+            public Statement Start;
+            public string Name;
+            public bool Open,Unsafe;
+            public readonly List<string> Params=new List<string>();
+            public readonly Dictionary<string,string> Types=new Dictionary<string,string>(CI);
+            public readonly List<Statement> Body=new List<Statement>();
+            public readonly HashSet<string> Locals=new HashSet<string>(CI);
+            public readonly Dictionary<string,List<Write>> Writes=new Dictionary<string,List<Write>>(CI);
+        }
+        sealed class Guard {
+            public string Test;
+            public bool Negative;
+        }
+        sealed class Context {
+            public Routine Function;
+            public Statement[] Loops;
+            public Guard[] Guards;
+            public bool UnsafeGuard;
+        }
+        readonly Dictionary<Statement,Context> contexts=new Dictionary<Statement,Context>();
+        readonly List<Routine> routines=new List<Routine>();
+        readonly Dictionary<string,List<Caller>> callers=new Dictionary<string,List<Caller>>(CI);
+        readonly Dictionary<string,List<Write>> writes=new Dictionary<string,List<Write>>(CI);
+        readonly List<VbAtom> fields=new List<VbAtom>();
+        readonly HashSet<string> structures=new HashSet<string>(CI);
+        readonly HashSet<string> byRef=new HashSet<string>(CI);
+        readonly HashSet<string> textComparison=new HashSet<string>(CI);
+        static void Record(Dictionary<string,List<Write>> map,string key,Write w) {
+            List<Write> list;
+            if(!map.TryGetValue(key,out list)) map[key]=list=new List<Write>();
+            list.Add(w);
+        }
+        static Write ValueAt(Statement st,Group value) {
+            return new Write { Site=st,Value=value.Value.Trim(),Offset=value.Index };
+        }
+        void Index(VbInput file) {
+            Routine fn=null;
+            var loops=new List<Statement>();
+            var branches=new List<List<Guard>>();
+            bool unsafeGuard=false;
+            foreach(var st in file.Body) {
+                string code=st.Code.TrimStart();
+                if(Regex.IsMatch(code,@"^Option\s+Compare\s+Text\b",RegexOptions.IgnoreCase)) textComparison.Add(file.Relative);
+                var container=VbContainer.Match(code);
+                if(container.Success && Eq(container.Groups[1].Value,"Structure")) structures.Add(st.Owner);
+                if(VbMethodEnd.IsMatch(code)) { fn=null; loops.Clear(); branches.Clear(); unsafeGuard=false; continue; }
+                var header=VbMethod.Match(code);
+                if(header.Success) {
+                    fn=new Routine { Start=st,Name=header.Groups[2].Value,Open=!Regex.IsMatch(code,@"\bPrivate\b",RegexOptions.IgnoreCase) };
+                    routines.Add(fn); loops.Clear(); branches.Clear(); unsafeGuard=false;
+                    if(Regex.IsMatch(code,@"\bByRef\b",RegexOptions.IgnoreCase)) byRef.Add(fn.Name);
+                    int open=st.Code.IndexOf('('),end;
+                    var args=open<0?new List<string>():Arguments(st,open+1,out end);
+                    if(args==null) fn.Unsafe=true;
+                    else foreach(var arg in args) {
+                        var p=Formal.Match(arg);
+                        if(!p.Success || fn.Params.Contains(p.Groups[1].Value,CI)) fn.Unsafe=true;
+                        else {
+                            fn.Params.Add(p.Groups[1].Value);
+                            fn.Types[p.Groups[1].Value]=p.Groups[2].Value;
+                            Shadow(st.File,st.Owner,st.Method,p.Groups[1].Value);
+                        }
+                    }
                     continue;
                 }
-                if(quoted) continue;
-                if(c=='\'') return null;
-                if(c=='(') nest++;
-                if(c==')') {
-                    if(nest==0) { output.Add(text.Substring(start,i-start).Trim()); return output; }
-                    nest--;
+                if(fn!=null) {
+                    fn.Body.Add(st);
+                    var test=IfStart.Match(st.Text);
+                    if(test.Success && Eq(test.Groups[1].Value,"If")) branches.Add(new List<Guard>());
+                    if(test.Success || Regex.IsMatch(code,@"^Else\b",RegexOptions.IgnoreCase)) {
+                        if(branches.Count==0) unsafeGuard=true;
+                        else {
+                            var current=branches.Last();
+                            if(current.Count>0) current[current.Count-1]=new Guard { Test=current.Last().Test,Negative=true };
+                            if(test.Success) current.Add(new Guard { Test=test.Groups[2].Value.Trim() });
+                            else if(!Eq(code.Trim(),"Else")) unsafeGuard=true;
+                        }
+                    } else if(Regex.IsMatch(code,@"^End\s+If\b",RegexOptions.IgnoreCase)) {
+                        if(branches.Count>0) branches.RemoveAt(branches.Count-1);
+                    } else if(Regex.IsMatch(code,@"^(?:If|ElseIf|Select|Case|While|Do|GoTo|Exit\s+For|Continue\s+For)\b",RegexOptions.IgnoreCase)) unsafeGuard=true;
+                    if(Regex.IsMatch(code,@"^Next\b",RegexOptions.IgnoreCase) && loops.Count>0) loops.RemoveAt(loops.Count-1);
+                    if(Regex.IsMatch(code,@"^For\b",RegexOptions.IgnoreCase)) {
+                        loops.Add(st);
+                        var counter=LoopStart.Match(st.Text);
+                        if(counter.Success && fn.Params.Contains(counter.Groups[1].Value,CI))
+                            Record(fn.Writes,counter.Groups[1].Value,new Write { Site=st });
+                    }
                 }
-                if(c==',' && nest==0) { output.Add(text.Substring(start,i-start).Trim()); start=i+1; }
-                if(output.Count>32) return null;
+                contexts[st]=new Context { Function=fn,Loops=loops.ToArray(),Guards=branches.SelectMany(g=>g).ToArray(),UnsafeGuard=unsafeGuard };
+                if(fn==null && structures.Contains(st.Owner)) {
+                    var group=GroupedFields.Match(st.Text);
+                    if(group.Success) {
+                        foreach(string item in group.Groups[1].Value.Split(','))
+                            fields.Add(new VbAtom { Name=Regex.Match(item,@"\w+").Value,Owner=st.Owner,
+                                File=st.File,Line=st.Line,Value="",Type=DeclaredType(item) });
+                        continue;
+                    }
+                }
+                var decl=(fn==null?Field:Local).Match(st.Text);
+                if(decl.Success) {
+                    string key=decl.Groups[1].Value;
+                    if(fn==null) {
+                        if(!VbConst.IsMatch(st.Text)) fields.Add(new VbAtom { Name=key,Owner=st.Owner,File=st.File,
+                            Line=st.Line,Value=decl.Groups[2].Value,Type=DeclaredType(st.Text) });
+                    } else {
+                        fn.Types[key]=DeclaredType(st.Text);
+                        if(!fn.Locals.Add(key)) Record(fn.Writes,key,new Write { Site=st });
+                    }
+                    if(decl.Groups[2].Success) {
+                        var w=ValueAt(st,decl.Groups[2]);
+                        w.Target=key;
+                        Record(writes,key,w);
+                        if(fn!=null) Record(fn.Writes,key,w);
+                    }
+                }
+                foreach(Match assign in Assignment.Matches(st.Code)) {
+                    string target=assign.Groups[1].Value;
+                    // Whitespace in the mask may include a string literal.
+                    int offset=assign.Groups[2].Index+assign.Groups[2].Length;
+                    var w=new Write { Site=st,Target=target,Offset=offset,Value=assign.Groups[2].Value=="=" && assign.Index==0?
+                        st.Text.Substring(offset).TrimEnd():null };
+                    if(w.Value!=null) {
+                        w.Offset+=w.Value.Length-w.Value.TrimStart().Length; w.Value=w.Value.TrimStart();
+                    }
+                    Record(writes,Last(target),w);
+                    if(fn!=null && !target.Contains(".")) Record(fn.Writes,target,w);
+                }
+                foreach(Match change in ArrayWrite.Matches(st.Code))
+                    Record(writes,Last(change.Groups[1].Value+change.Groups[2].Value),new Write { Site=st });
             }
-            return null;
         }
-        public string ResolveCall(string tail,VbInput input,int line,out string traceText) {
-            traceText="";
-            var args=Args(tail);
-            if(args==null || args.Count==0 || args[0].Length==0) return null;
-            string owner=input.Owner[line-1], method=input.Method[line-1], file=input.Relative;
-            List<string> chain=new List<string>();
-            string direct=Atom(args[0],owner,method,file,chain,0);
-            if(direct!=null && Device.IsMatch(direct)) {
-                traceText=" via-const raw="+direct+(chain.Count>0?" @"+String.Join(">",chain):"");
-                return direct;
+        string ReceiverOwner(Statement st,string receiver) {
+            if(receiver.Length==0 || Eq(receiver,"Me")) return st.Owner;
+            Context context;
+            string type;
+            if(contexts.TryGetValue(st,out context) && context.Function!=null &&
+                context.Function.Types.TryGetValue(receiver,out type)) return type;
+            var member=fields.FirstOrDefault(f=>Eq(f.Owner,st.Owner) && Eq(f.Name,receiver));
+            return member==null?receiver:member.Type;
+        }
+        void IndexCalls(VbInput file) {
+            foreach(var st in file.Body) foreach(Match m in Invocation.Matches(st.Code)) {
+                string name=m.Groups[1].Value;
+                if(!callers.ContainsKey(name) || Declaration(st,m,true)) continue;
+                int end;
+                var args=Arguments(st,m.Index+m.Length,out end);
+                Context context;
+                if(byRef.Contains(name) && args!=null && contexts.TryGetValue(st,out context)) {
+                    // A ByRef overload can invalidate a single-write proof even after the use.
+                    foreach(string arg in args.Where(a=>VbRef.IsMatch(a))) {
+                        var change=new Write { Site=st };
+                        Record(writes,Last(arg),change);
+                        if(context.Function!=null && !arg.Contains(".")) Record(context.Function.Writes,arg,change);
+                    }
+                }
+                string prefix=st.Code.Substring(0,m.Index).TrimEnd();
+                var receiver=Regex.Match(prefix,@"(\w+)\s*\.$");
+                var def=routines.First(r=>Eq(r.Name,name));
+                bool bound=prefix.EndsWith(".") ?
+                    receiver.Success && OwnerMatch(def.Start.Owner,ReceiverOwner(st,receiver.Groups[1].Value)) :
+                    Eq(def.Start.Owner,st.Owner);
+                callers[name].Add(new Caller { Site=st,Line=st.At(m.Index),Args=args,Bound=bound });
             }
-            if(args.Count<2) return null;
-            var v1=new List<string>(); var v2=new List<string>();
-            string k1=Kind(args[0],owner,method,file,v1,0), k2=Kind(args[1],owner,method,file,v2,0);
-            if(k1!=null && k2!=null) return null;
-            string kind=k1??k2;
-            if(kind==null) return null;
-            chain=k1!=null?v1:v2;
-            string value=Atom(args[k1!=null?1:0],owner,method,file,chain,0);
-            if(value==null || !DecimalDigits.IsMatch(value)) return null;
-            string addr=kind+value;
-            if(!Device.IsMatch(addr)) return null;
-            traceText=" split-args raw="+addr+(chain.Count>0?" @"+String.Join(">",chain):"");
-            return addr;
+        }
+        sealed class Unknown : Exception {
+            public readonly string Hint;
+            public Unknown(string reason,string hint="") : base(reason) { Hint=hint; }
+        }
+        sealed class Evidence {
+            public string Value,Trace;
+        }
+        static void Require(bool ok,string reason) { if(!ok) throw new Unknown(reason); }
+        Dictionary<string,int> Constructor(string type,out int arity) {
+            var candidates=routines.Where(r=>Eq(r.Name,"New") && OwnerMatch(r.Start.Owner,type) && structures.Contains(r.Start.Owner)).Take(2).ToArray();
+            Require(candidates.Length==1 && !candidates[0].Unsafe,"TABLE_CONSTRUCTOR");
+            var ctor=candidates[0];
+            arity=ctor.Params.Count;
+            var map=new Dictionary<string,int>(CI);
+            foreach(var line in ctor.Body) {
+                var copy=SimpleCopy.Match(line.Text);
+                string key=copy.Groups[1].Value;
+                int i=ctor.Params.FindIndex(p=>Eq(p,copy.Groups[2].Value));
+                Require(copy.Success && i>=0 && !map.ContainsKey(key) &&
+                    (line.Text.TrimStart().StartsWith("Me.",StringComparison.OrdinalIgnoreCase) || !ctor.Params.Contains(key,CI)) &&
+                    fields.Count(f=>Eq(f.Owner,ctor.Start.Owner) && Eq(f.Name,key))==1,"TABLE_CONSTRUCTOR");
+                map.Add(key,i);
+            }
+            return map;
+        }
+        static string Cell(Dictionary<string,int> map,List<string> args,string field) {
+            int pos;
+            Require(map.TryGetValue(field,out pos) && pos<args.Count,"TABLE_FIELD");
+            return args[pos];
+        }
+        static bool MatchesRow(Context ctx,Match reference,Dictionary<string,int> map,List<string> args) {
+            bool include=true;
+            foreach(var g in ctx.Guards) {
+                var pred=Predicate.Match(Unwrap(g.Test));
+                var lhs=TableRef.Match(pred.Groups[1].Value.Trim());
+                Require(pred.Success && lhs.Success && Eq(reference.Groups[1].Value,lhs.Groups[1].Value) &&
+                    Eq(reference.Groups[2].Value,lhs.Groups[2].Value) && !Eq(reference.Groups[3].Value,lhs.Groups[3].Value),"GUARD_UNKNOWN");
+                string cell=Cell(map,args,lhs.Groups[3].Value),expected=pred.Groups[3].Value;
+                bool literal=expected.StartsWith("\"");
+                Require(literal?cell.StartsWith("\""):Eq(cell,"True") || Eq(cell,"False"),"GUARD_UNKNOWN");
+                bool equal=literal?cell==expected:Eq(cell,expected);
+                include &= equal ^ (pred.Groups[2].Value=="<>") ^ g.Negative;
+            }
+            return include;
+        }
+        static readonly Regex EarlyExit=Rx(@"\b(?:Exit\s+(?:For|Sub|Function)|Continue\s+For|GoTo|Return|Throw)\b");
+        static Match FullLoop(Context ctx) {
+            Require(ctx.Loops.Length==1,"RANGE_UNKNOWN");
+            var loop=LoopStart.Match(ctx.Loops[0].Text);
+            Require(loop.Success && !ctx.Function.Writes.ContainsKey(loop.Groups[1].Value),"RANGE_UNKNOWN");
+            int first=ctx.Function.Body.IndexOf(ctx.Loops[0]);
+            var end=ctx.Function.Body.Skip(first+1).FirstOrDefault(x=>Regex.IsMatch(x.Code,@"^\s*Next\b",RegexOptions.IgnoreCase));
+            Require(end!=null && (Eq(end.Code.Trim(),"Next") || Eq(Regex.Replace(end.Code,@"\s+",""),"Next"+loop.Groups[1].Value)),"RANGE_UNKNOWN");
+            Require(!ctx.UnsafeGuard && !ctx.Function.Body.Skip(first+1).TakeWhile(x=>x!=end).Any(x=>EarlyExit.IsMatch(x.Code)),"GUARD_UNKNOWN");
+            return loop;
+        }
+        static string Receiver(string path) {
+            int dot=path.LastIndexOf('.');
+            return dot<0?"":path.Substring(0,dot);
+        }
+        List<Evidence> Table(Statement st,Match reference) {
+            var ctx=contexts[st];
+            var loop=FullLoop(ctx);
+            Require(ctx.Guards.Length==0 || !textComparison.Contains(st.File),"GUARD_UNKNOWN");
+            string table=reference.Groups[1].Value;
+            Require(Eq(loop.Groups[1].Value,reference.Groups[2].Value) && loop.Groups[2].Value=="0" &&
+                Eq(Regex.Replace(loop.Groups[3].Value,@"\s+",""),table+".Length-1"),"RANGE_UNKNOWN");
+            List<Write> all;
+            Require(writes.TryGetValue(Last(table),out all),"TABLE_UNKNOWN");
+            Require(all.Count==1,"TABLE_REASSIGNED");
+            var w=all[0];
+            var init=Initializer.Match(w.Value??"");
+            Require(init.Success,"TABLE_DYNAMIC");
+            var place=contexts[w.Site];
+            Require(place.Guards.Length==0 && !place.UnsafeGuard && place.Loops.Length==0,"TABLE_DYNAMIC");
+            string owner=ReceiverOwner(st,Receiver(table)),target=ReceiverOwner(w.Site,Receiver(w.Target));
+            Require(Eq(owner,target) || OwnerMatch(target,owner) || OwnerMatch(owner,target),"TABLE_UNKNOWN");
+            if(place.Function!=null && place.Function.Locals.Contains(Last(table)))
+                Require(place.Function==ctx.Function && Eq(table,w.Target) && w.Site.Line<st.Line,"TABLE_UNKNOWN");
+            if(place.Function==ctx.Function) Require(w.Site.Line<ctx.Loops[0].Line,"TABLE_DYNAMIC");
+            string type=init.Groups[1].Value;
+            int arity;
+            var map=Constructor(type,out arity);
+            int pos=w.Offset+init.Groups[2].Index,limit=pos+init.Groups[2].Length;
+            var result=new List<Evidence>();
+            while(pos<limit) {
+                var element=Element.Match(w.Site.Code,pos);
+                Require(element.Success && Eq(element.Groups[1].Value,type),"TABLE_DYNAMIC");
+                int at=w.Site.At(w.Site.Code.IndexOf("New",pos,StringComparison.OrdinalIgnoreCase));
+                int end;
+                var args=Arguments(w.Site,element.Index+element.Length,out end);
+                Require(args!=null && args.Count==arity && args.All(a=>SimpleValue.IsMatch(a)) && end<=limit,"TABLE_DYNAMIC");
+                string value=Cell(map,args,reference.Groups[3].Value).Trim('"');
+                Require(DecimalDigits.IsMatch(value),"TABLE_DYNAMIC");
+                if(MatchesRow(ctx,reference,map,args)) {
+                    result.Add(new Evidence { Value=value,Trace=" table-enumerated table="+w.Site.File+":"+at });
+                    Require(result.Count<=256,"EXPANSION_LIMIT");
+                }
+                pos=end;
+                while(pos<limit && Char.IsWhiteSpace(w.Site.Text[pos])) pos++;
+                if(pos==limit) break;
+                Require(w.Site.Text[pos++]==',',"TABLE_DYNAMIC");
+            }
+            Require(result.Count>0,"NO_MATCHING_ROW");
+            return result;
+        }
+        sealed class Binding {
+            public Caller Caller;
+            public string Index;
+            public int Iteration;
+            public bool Parameter;
+            public int Steps;
+            public readonly List<string> Trace=new List<string>();
+        }
+        static int Integer(string value) {
+            int n;
+            Require(Int32.TryParse(value,System.Globalization.NumberStyles.AllowLeadingSign,
+                System.Globalization.CultureInfo.InvariantCulture,out n),"NON_CONSTANT_BASE");
+            return n;
+        }
+        static string Digits(int n) { return n.ToString(System.Globalization.CultureInfo.InvariantCulture); }
+        static int Operator(string expr) {
+            int nest=0,product=-1;
+            for(int i=expr.Length-1;i>=0;i--) {
+                char c=expr[i];
+                if(c==')') nest++;
+                else if(c=='(') nest--;
+                else if(nest==0 && i>0) {
+                    if(c=='+' || c=='-') return i;
+                    if(c=='*' && product<0) product=i;
+                }
+                Require(nest>=0,"NON_CONSTANT_BASE");
+            }
+            Require(nest==0,"NON_CONSTANT_BASE");
+            return product;
+        }
+        static bool NumericType(string type) {
+            return type.Length==0 || Eq(type,"Integer") || Eq(type,"Int32") || Eq(type,"System.Int32");
+        }
+        string Eval(string expr,Statement st,Binding b,int depth,bool numeric=false) {
+            Require(depth<24 && expr.Length<=4096 && ++b.Steps<=512,"EXPRESSION_LIMIT");
+            expr=expr.Trim();
+            Require(expr.Length>0,"NON_CONSTANT_BASE");
+            var lit=LiteralAtom.Match(expr);
+            if(lit.Success) {
+                Require(!numeric,"NON_CONSTANT_BASE");
+                return lit.Groups[1].Value;
+            }
+            if(DecimalDigits.IsMatch(expr)) return expr;
+            int op=Operator(expr);
+            if(op>=0) {
+                int l=Integer(Eval(expr.Substring(0,op),st,b,depth+1,true));
+                int r=Integer(Eval(expr.Substring(op+1),st,b,depth+1,true));
+                return Digits(checked(expr[op]=='+'?l+r:expr[op]=='-'?l-r:l*r));
+            }
+            if(expr[0]=='(' && expr.EndsWith(")")) {
+                int n=0;
+                for(int i=0;i<expr.Length-1;i++) {
+                    if(expr[i]=='(') n++;
+                    if(expr[i]==')') n--;
+                    if(n==0) break;
+                }
+                if(n==1) return Eval(expr.Substring(1,expr.Length-2),st,b,depth+1,numeric);
+            }
+            var format=AsText.Match(expr);
+            var cast=NumberCast.Match(expr);
+            if(format.Success) {
+                Require(!numeric,"NON_CONSTANT_BASE");
+                return Digits(Integer(Eval(format.Groups[1].Value,st,b,depth+1,true)));
+            }
+            if(cast.Success) return Digits(Integer(Eval(cast.Groups[1].Value,st,b,depth+1)));
+            if(expr.StartsWith("-")) return Digits(checked(-Integer(Eval(expr.Substring(1),st,b,depth+1,true))));
+            Require(VbRef.IsMatch(expr),"NON_CONSTANT_BASE");
+            Context ctx;
+            if(contexts.TryGetValue(st,out ctx) && ctx.Function!=null) {
+                var fn=ctx.Function;
+                if(Eq(expr,b.Index)) return Digits(b.Iteration);
+                if(ctx.Loops.Any(x=>Eq(LoopStart.Match(x.Text).Groups[1].Value,expr))) throw new Unknown("LOOP_REQUIRED");
+                int index=fn.Params.FindIndex(p=>Eq(p,expr));
+                if(index>=0) {
+                    Require(!fn.Writes.ContainsKey(expr) && !fn.Locals.Contains(expr),"MULTI_ASSIGN");
+                    Require(!numeric || NumericType(fn.Types[expr]),"NON_CONSTANT_BASE");
+                    Require(!fn.Unsafe && routines.Count(r=>Eq(r.Name,fn.Name))==1,"PARAMETER_OPEN");
+                    b.Parameter=true;
+                    if(b.Caller==null) throw new Unknown("PARAMETER_REQUIRED");
+                    var call=b.Caller;
+                    Require(call.Bound && call.Args!=null && call.Args.Count==fn.Params.Count,"PARAMETER_OPEN");
+                    try {
+                        return Eval(call.Args[index],call.Site,new Binding(),depth+1,numeric);
+                    } catch(Unknown ex) {
+                        if(ex.Message=="MULTI_ASSIGN" || ex.Message=="MUTABLE_FIELD") throw;
+                        throw new Unknown("PARAMETER_OPEN");
+                    }
+                }
+                if(fn.Locals.Contains(expr)) {
+                    Require(!numeric || NumericType(fn.Types[expr]),"NON_CONSTANT_BASE");
+                    List<Write> all;
+                    Require(fn.Writes.TryGetValue(expr,out all),"NON_CONSTANT_BASE");
+                    Require(all.Count==1 && all[0].Value!=null,"MULTI_ASSIGN");
+                    var w=all[0]; var place=contexts[w.Site];
+                    Require(w.Site.Line<st.Line && place.Guards.Length==0 && !place.UnsafeGuard &&
+                        (place.Loops.Length==0 || place.Loops.SequenceEqual(ctx.Loops)),"NON_CONSTANT_BASE");
+                    b.Trace.Add("local="+w.Site.Anchor());
+                    return Eval(w.Value,w.Site,b,depth+1,numeric);
+                }
+            }
+            var constants=Find(expr,st.Owner,st.Method,st.File,"Const");
+            if(constants.Length==1) {
+                var constant=constants[0];
+                Require(!numeric || NumericType(constant.Type),"NON_CONSTANT_BASE");
+                b.Trace.Add(constant.Anchor());
+                return Eval(constant.Value,constant.Site,b,depth+1,numeric);
+            }
+            string prefix=Receiver(expr);
+            var field=fields.FirstOrDefault(f=>Eq(f.Name,Last(expr)) && (prefix.Length==0 || Eq(prefix,"Me")?
+                Eq(f.Owner,st.Owner):OwnerMatch(f.Owner,ReceiverOwner(st,prefix))));
+            if(field!=null) {
+                List<Write> sites;
+                string hint=field.Value.Length>0?field.Anchor():writes.TryGetValue(field.Name,out sites)?
+                    sites.Where(w=>Eq(w.Site.Owner,field.Owner) && w.Value!=null).Select(w=>w.Site.Anchor()).FirstOrDefault():null;
+                throw new Unknown("MUTABLE_FIELD",hint==null?"":" initial="+hint);
+            }
+            throw new Unknown("NON_CONSTANT_BASE");
+        }
+        List<Evidence> Expand(Statement st,string expr,Caller caller) {
+            var b=new Binding { Caller=caller };
+            var result=new List<Evidence>();
+            try {
+                var value=Eval(expr,st,b,0);
+                result.Add(new Evidence { Value=value,Trace=String.Join(" ",b.Trace) });
+            } catch(Unknown ex) {
+                if(ex.Message!="LOOP_REQUIRED") throw;
+                var ctx=contexts[st];
+                var loop=FullLoop(ctx);
+                int lo=Integer(Eval(loop.Groups[2].Value,ctx.Loops[0],b,0,true));
+                int hi=Integer(Eval(loop.Groups[3].Value,ctx.Loops[0],b,0,true));
+                Require(hi>=lo,"RANGE_UNKNOWN");
+                Require((long)hi-lo<256,"EXPANSION_LIMIT");
+                Require(ctx.Guards.Length==0,"GUARD_UNKNOWN");
+                for(long i=lo;i<=hi;i++) {
+                    b.Index=loop.Groups[1].Value; b.Iteration=(int)i; b.Trace.Clear(); b.Steps=0;
+                    var value=Eval(expr,st,b,0);
+                    result.Add(new Evidence { Value=value,Trace="loop-enumerated "+b.Index+"="+i+" "+String.Join(" ",b.Trace) });
+                }
+            }
+            if(b.Parameter) {
+                foreach(var row in result) row.Trace+=" via-parameter caller="+caller.Site.File+":"+caller.Line+
+                    (contexts[st].Function.Open?" open-callers":"");
+            }
+            return result;
+        }
+        static void ValidateRows(List<Evidence> rows,string kind) {
+            foreach(var row in rows)
+                Require(kind==null?Device.IsMatch(row.Value):DecimalDigits.IsMatch(row.Value),"NON_CONSTANT_BASE");
+        }
+        public bool Resolve(Statement st,int n,List<string> args,string mode,string name,Side s,bool qualified) {
+            string reason="DYNAMIC_OR_MULTILINE_APP_ARGUMENT",hint="";
+            try {
+                Require(args!=null && args.Count>0 && contexts.ContainsKey(st),reason);
+                var chain=new List<string>();
+                string kind=null,expr=args[0];
+                if(args.Count>=2 && !(LiteralAtom.IsMatch(expr) && Device.IsMatch(expr.Trim('"')))) {
+                    string a=Kind(Qualified(args[0]),st.Owner,st.Method,st.File,chain,0);
+                    string b=Kind(Qualified(args[1]),st.Owner,st.Method,st.File,chain,0);
+                    Require(a==null || b==null,"AMBIGUOUS_DEVICE");
+                    kind=a??b;
+                    if(a!=null) expr=args[1];
+                }
+                bool provider=chain.Contains("keyence-qualified-device");
+                Require(!qualified || provider && args.Count(x=>KeyenceDeviceMember.IsMatch(Qualified(x)))==1,"UNSUPPORTED_ARGUMENTS");
+                Require(!TextApi.IsMatch(name) || provider,"DEVICE_UNKNOWN");
+                Require(mode!="registered" || provider,"DEVICE_UNKNOWN");
+                if(kind==null && args.Count>1 && args[0].IndexOf("DKV7K_",StringComparison.OrdinalIgnoreCase)>=0) throw new Unknown("DEVICE_UNKNOWN");
+                var reference=TableRef.Match(expr);
+                List<Evidence> rows;
+                try {
+                    rows=reference.Success?Table(st,reference):Expand(st,expr,null);
+                    ValidateRows(rows,kind);
+                } catch(Unknown ex) {
+                    if(ex.Message!="PARAMETER_REQUIRED") throw;
+                    var fn=contexts[st].Function;
+                    rows=new List<Evidence>();
+                    var failures=new List<Unknown>();
+                    Require(callers[fn.Name].Count>0,"PARAMETER_OPEN");
+                    foreach(var caller in callers[fn.Name]) {
+                        try {
+                            var batch=Expand(st,expr,caller);
+                            ValidateRows(batch,kind);
+                            rows.AddRange(batch);
+                        } catch(Unknown failure) {
+                            if(failure.Message=="EXPANSION_LIMIT") throw;
+                            failures.Add(new Unknown(failure.Message,failure.Hint+" caller="+caller.Site.File+":"+caller.Line));
+                        } catch(OverflowException) { failures.Add(new Unknown("OVERFLOW"," caller="+caller.Site.File+":"+caller.Line)); }
+                        Require(rows.Count<=256,"EXPANSION_LIMIT");
+                    }
+                    foreach(var failure in failures) s.UnknownCall(failure.Message,st.File,n,mode,failure.Hint);
+                }
+                foreach(var row in rows) {
+                    string addr=kind+row.Value;
+                    string trace=(kind==null?" via-const":" split-args")+" raw="+addr+
+                        (chain.Count==0?"":" @"+String.Join(">",chain))+" "+row.Trace.Trim();
+                    s.Add(addr,mode,st.File,n,name+trace.TrimEnd());
+                }
+                return true;
+            } catch(Unknown ex) { reason=ex.Message; hint=ex.Hint; }
+              catch(OverflowException) { reason="OVERFLOW"; }
+            if(Generic.IsMatch(name) && !qualified && !GenericHint.IsMatch(String.Join(",",args??new List<string>()))) return false;
+            s.UnknownCall(reason,st.File,n,mode,hint);
+            return true;
         }
     }
 
@@ -489,7 +1025,7 @@ if(typeCount==0 && !Shadowed(file,owner,method,expr.Split('.')[0]) &&
             side,v.Candidates,v.Parsed,v.Uses.Count,v.Unsupported,v.Unresolved,v.Unknown,v.Skipped,v.Limited?"YES":"NO",v.IgnoredDirs,v.Bytes));
     }
     static Dictionary<string,List<Use>> Group(Side side) {
-        return side.Uses.GroupBy(u=>u.Address,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.ToList(),StringComparer.Ordinal);
+        return side.Uses.Where(u=>u.Mode!="registered").GroupBy(u=>u.Address,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.ToList(),StringComparer.Ordinal);
     }
     static string Sample(List<Use> uses) {
         return string.Join(" | ",uses.Take(5).Select(u=>u.Anchor()).ToArray()) + (uses.Count>5?" | +"+(uses.Count-5)+" refs":"");
@@ -560,21 +1096,26 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         }
         var outp=new StringBuilder();
         outp.AppendLine("PULSAR 静的照合プローブ "+Version+" (検証用・製品版ではない)");
-        outp.AppendLine("番地の表記が一致した候補のみ。接続先・型・幅・別名・実機挙動は未確認です。");
+        outp.AppendLine("番地の表記一致・互換未確認");
+        outp.AppendLine("接続先・型・幅・別名・実機挙動は未確認です。");
         outp.AppendLine("DMの先頭ゼロだけを比較時に揃えます。その他の機器種の基数・別表記は推定しません。");
         outp.AppendLine("TYPE_CHECK は型の相違候補。BASE_CHECK は数字の基底が同じだけでビットと語は結びつけない。どちらも一致件数に含めません。");
         outp.AppendLine("上の候補を1件選び、相手に聞く質問と両側の根拠を確認してください。");
         outp.AppendLine(String.Format("MATCH={0}; LADDER_ONLY={1}; APP_ONLY={2}",r.Matches,r.LadderOnly,r.AppOnly));
+        if(r.Matches==0) outp.AppendLine("接続していない証明ではありません");
         outp.AppendLine(String.Format("TYPE_CHECK={0}; BASE_CHECK={1}",r.TypeChecks,r.BaseChecks));
         Counts(outp,"PLC",r.Ladder); Counts(outp,"APP",r.App);
+        outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
+        foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
         if(a.Count==0 || b.Count==0) {
-            outp.AppendLine("両側で比較できる証拠が不足しています。一致0は非接続の証明ではありません。");
+            outp.AppendLine("両側で比較できる証拠が不足しています。");
             if(a.Count==0) outp.AppendLine("PLC担当への質問：テキスト形式のニーモニック出力と番地の根拠行はどれですか？");
             if(b.Count==0) outp.AppendLine("アプリ担当への質問：PLC通信の呼び出しを含むC#/VB.NETフォルダと、番地を指定する行はどれですか？");
         }
         if(r.Ladder.Limited || r.App.Limited) outp.AppendLine("走査上限に到達。件数は一部です。対象フォルダを絞ってください。");
         if(r.Matches>200 || r.LadderOnly>100 || r.AppOnly>100) outp.AppendLine("明細は一致200件、片側各100件まで。番地ごとの根拠は先頭5参照まで。範囲を絞ると残りを表示できます。");
         outp.AppendLine(); outp.Append(cross).Append(conflicts).Append(relations).Append(one);
+        foreach(var u in r.App.Uses) outp.AppendLine((u.Mode=="registered"?"REGISTERED ":"APP_REF ")+u.Address+" "+u.Anchor());
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");
             foreach(string u in r.Ladder.Notices) outp.AppendLine("PLC "+u);
@@ -597,7 +1138,7 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         }
         Console.OutputEncoding=new UTF8Encoding(false);
         if(args.Length==1 && args[0]=="--help") {
-            Console.WriteLine("PulsarProbeV3.exe --ladder <local folder path> --app <local folder path>  (one side may be omitted; no arguments opens GUI)");
+            Console.WriteLine("PulsarProbeV4.exe --ladder <local folder path> --app <local folder path>  (one side may be omitted; no arguments opens GUI)");
             return 0;
         }
         if(args.Length==1 && args[0]=="--version") { Console.WriteLine(Version); return 0; }
