@@ -1,0 +1,926 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Globalization;
+
+internal static partial class PulsarProbe {
+    // Both languages use the same value and call-site model. Keep the original VB
+    // statement for the V4 indexed-table proof (including its mutation checks).
+    sealed class CsWorld {
+        readonly bool vb;
+        readonly VbWorld legacy;
+        readonly Side side;
+        readonly StringComparer cmp;
+        public CsWorld(bool isVb,VbWorld old,Side output) {
+            vb=isVb; legacy=old; side=output;
+            cmp=vb?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        }
+        sealed class Unproven : Exception {
+            public Unproven(string reason="NON_CONSTANT_BASE"):base(reason) {}
+        }
+        static void Check(bool ok,string why="NON_CONSTANT_BASE") { if(!ok) throw new Unproven(why); }
+        sealed class Token {
+            public string S,Raw;
+            public int Line;
+            public Seq Body;
+        }
+        sealed class Seq : List<Token> {
+            public Seq() {}
+            public Seq(IEnumerable<Token> items):base(items) {}
+            public string At(int i) { return i<0 || i>=Count?"":this[i].S; }
+            public Seq Part(int from,int end=-1) { return new Seq(GetRange(from,(end<0?Count:end)-from)); }
+            public int Pos(string s) { return FindIndex(t=>t.S==s); }
+            public string Text { get { return String.Join("",this.Select(t=>t.Raw)); } }
+            public List<Seq> Split(string sep=",") {
+                var r=new List<Seq>(); int start=0;
+                for(int i=0;i<Count;i++) if(At(i)==sep) { r.Add(Part(start,i)); start=i+1; }
+                if(start<Count) r.Add(Part(start));
+                return r;
+            }
+        }
+        string Key(string name) { return vb?name.ToLowerInvariant():name; }
+        static bool Id(string s) { return s.Length>0 && (s[0]=='_' || Char.IsLetter(s[0])); }
+        static readonly Regex Symbols= new Regex(@"\G(?:\w+|==|!=|<=|>=|<>|=>|\+\+|--|[-+*/%&|^]=|&&|\|\||:=|\?\.|.)");
+        Seq Lex(string src,int line) {
+            int at=0;
+            return ReadTokens(src,ref at,ref line,'\0',0);
+        }
+        Seq ReadTokens(string src,ref int p,ref int line,char close,int depth) {
+            Check(depth<100,"EXPRESSION_LIMIT");
+            var result=new Seq();
+            while(p<src.Length) {
+                int start=p; char c=src[p++];
+                if(c==close) break;
+                if(Char.IsWhiteSpace(c)) { if(c=='\n') line++; continue; }
+                if(!vb && c=='/' && p<src.Length && (src[p]=='/' || src[p]=='*')) {
+                    bool block=src[p++]=='*';
+                    int end=src.IndexOf(block?"*/":"\n",p,StringComparison.Ordinal);
+                    while(p<(end<0?src.Length:end)) if(src[p++]=='\n') line++;
+                    if(block && end>=0) p+=2;
+                    continue;
+                }
+                var t=new Token {Line=line};
+                int q=start;
+                while(q<src.Length && (src[q]=='$' || src[q]=='@')) q++;
+                if(q<src.Length && (src[q]=='"' || !vb && src[q]=='\'')) {
+                    char quote=src[q];
+                    bool verb=vb || src.Substring(start,q-start).Contains("@");
+                    int run=1;
+                    if(!verb && quote=='"') while(q+run<src.Length && src[q+run]=='"') run++;
+                    bool raw=run>=3;
+                    if(!raw) run=1;
+                    p=q+run;
+                    while(p<src.Length) {
+                        char ch=src[p++];
+                        if(ch=='\n') line++;
+                        if(!verb && !raw && ch=='\\' && p<src.Length) { p++; continue; }
+                        if(ch!=quote) continue;
+                        if(verb && p<src.Length && src[p]==quote) { p++; continue; }
+                        if(raw) {
+                            int k=p-1;
+                            while(p<src.Length && src[p]==quote) p++;
+                            if(p-k<run) continue;
+                        }
+                        break;
+                    }
+                    t.S="#literal";
+                } else if(c=='(' || c=='[' || c=='{') {
+                    t.S=c.ToString();
+                    t.Body=ReadTokens(src,ref p,ref line,c=='('?')':c=='['?']':'}',depth+1);
+                } else {
+                    var m=Symbols.Match(src,start);
+                    Check(m.Success);
+                    p=start+m.Length;
+                    t.S=Key(m.Value);
+                }
+                t.Raw=src.Substring(start,p-start);
+                result.Add(t);
+            }
+            return result;
+        }
+        sealed class Method {
+            public string Owner,Name;
+            public List<string> Args=new List<string>();
+            public HashSet<int> Ref=new HashSet<int>();
+            public List<Site> Body=new List<Site>();
+            public List<CallSite> Callers=new List<CallSite>();
+        }
+        sealed class Guard {
+            public Seq Test,Choice;
+            public List<Seq> Exclude=new List<Seq>();
+            public bool Loop,Unsafe,Switch;
+            public Site Header;
+        }
+        sealed class Site {
+            public string Owner,File;
+            public Method Fn;
+            public Statement Original;
+            public Seq Code;
+            public Guard[] Scope;
+            public string Anchor { get { return File+":"+Code[0].Line; } }
+        }
+        sealed class Def {
+            public Site Site;
+            public string Name,Type;
+            public Seq Expr;
+            public bool Frozen,Dirty;
+            public Def Alias;
+        }
+        sealed class CallSite {
+            public Site Site;
+            public string Receiver,Name,Raw;
+            public int Line;
+            public List<Seq> Args;
+            public Method Target;
+            public bool Shadow;
+        }
+        readonly List<Method> methods=new List<Method>();
+        readonly List<Def> defs=new List<Def>();
+        readonly List<CallSite> calls=new List<CallSite>();
+        readonly HashSet<string> enums=new HashSet<string>();
+        readonly List<Site> sites=new List<Site>();
+        string file;
+        Method Start(string owner,string name,Seq args) {
+            var f=new Method {Name=name,Owner=owner};
+            foreach(var a in args.Split()) {
+                int end=a.Pos("="); var names=a.Part(0,end).Where(t=>Id(t.S) && t.S!="byval" && t.S!="byref").ToList();
+                if(a.Pos("byref")>=0 || a.Pos("ref")>=0 || a.Pos("out")>=0) f.Ref.Add(f.Args.Count);
+                f.Args.Add(names.Count==0?"":(vb?names.First():names.Last()).S);
+            }
+            methods.Add(f); return f;
+        }
+        static string Join(string owner,string name) { return owner==""?name:owner+"."+name; }
+        void CSharp(Seq x,string owner,Method fn,List<Guard> scope,int depth) {
+            Check(depth<100,"EXPRESSION_LIMIT");
+            for(int i=0;i<x.Count;) {
+                if(x.At(i)==";") { i++; continue; }
+                if(x.At(i)=="{") { CSharp(x[i++].Body,owner,fn,scope,depth+1); continue; }
+                if((x.At(i)=="for" || x.At(i)=="foreach" || x.At(i)=="if" || x.At(i)=="switch") && x.At(i+1)=="(") {
+                    i=Controlled(x,i,owner,fn,scope,depth+1); continue;
+                }
+                int a=i;
+                while(i<x.Count && x.At(i)!=";" && x.At(i)!="{" && x.At(i)!="=>") i++;
+                var head=x.Part(a,i);
+                int type=head.FindIndex(t=>t.S=="class" || t.S=="struct" || t.S=="namespace" || t.S=="enum" || t.S=="record");
+                if(fn==null && type>=0 && type+1<head.Count && head.Pos("=")<0) {
+                    string name=Join(owner,head.At(type+1));
+                    if(x.At(i)=="{") {
+                        var b=x[i++].Body;
+                        if(head.At(type)=="enum") {
+                            foreach(var item in b.Split()) enums.Add(Join(name,item.At(0)));
+                        } else CSharp(b,name,null,scope,depth+1);
+                    } else if(head.At(type)=="namespace") owner=name;
+                    continue;
+                }
+                int par=head.Pos("(");
+                if(fn==null && par>0 && head.Pos("=")<0 && head.At(par-2)!="." && (x.At(i)=="{" || x.At(i)=="=>")) {
+                    var f=Start(owner,head.At(par-1),head[par].Body);
+                    if(x.At(i)=="{") CSharp(x[i++].Body,owner,f,new List<Guard>(),depth+1);
+                    else {
+                        a=++i; while(i<x.Count && x.At(i)!=";") i++;
+                        Add(x.Part(a,i),owner,f,scope,null);
+                    }
+                    continue;
+                }
+                if(x.At(i)=="{" && head.Pos("=")<0 && head.Pos("new")<0) {
+                    Add(head,owner,fn,scope,null);
+                    CSharp(x[i++].Body,owner,fn,scope,depth+1); continue;
+                }
+                while(i<x.Count && x.At(i)!=";") i++;
+                Add(x.Part(a,i),owner,fn,scope,null);
+            }
+        }
+        int Controlled(Seq x,int i,string owner,Method fn,List<Guard> scope,int depth) {
+            Check(depth<100,"EXPRESSION_LIMIT");
+            string op=x.At(i);
+            var test=x[i+1].Body;
+            var h=Add(x.Part(i,i+2),owner,fn,scope,null);
+            i+=2;
+            if(op=="switch" && x.At(i)=="{") {
+                var b=x[i++].Body; var options=new List<Seq>();
+                for(int j=0;j<b.Count;j++) if(b.At(j)=="case") {
+                    int k=j+1; while(k<b.Count && b.At(k)!=":") k++;
+                    options.Add(b.Part(j+1,k));
+                }
+                for(int j=0;j<b.Count;) {
+                    int begin=j++;
+                    while(j<b.Count && b.At(j)!=":") j++;
+                    if(j==b.Count) break;
+                    var g=new Guard {Switch=true,Test=test,Choice=b.At(begin)=="default"?null:b.Part(begin+1,j),Exclude=options};
+                    begin=++j;
+                    while(j<b.Count && b.At(j)!="case" && b.At(j)!="default") j++;
+                    CSharp(b.Part(begin,j),owner,fn,new List<Guard>(scope){g},depth+1);
+                }
+                return i;
+            }
+            var guard=new Guard {Test=test,Header=h,Loop=op!="if"};
+            i=One(x,i,owner,fn,new List<Guard>(scope){guard},depth+1);
+            if(op=="if" && x.At(i)=="else")
+                i=One(x,i+1,owner,fn,new List<Guard>(scope){new Guard {Exclude=new List<Seq>{test}}},depth+1);
+            return i;
+        }
+        int One(Seq x,int i,string owner,Method fn,List<Guard> scope,int depth) {
+            if(x.At(i)=="{") CSharp(x[i++].Body,owner,fn,scope,depth);
+            else if(x.At(i+1)=="(" && Regex.IsMatch(x.At(i),"^(if|foreach|for|switch)$")) return Controlled(x,i,owner,fn,scope,depth);
+            else {
+                int a=i;
+                while(i<x.Count && x.At(i)!=";") i++;
+                Add(x.Part(a,i),owner,fn,scope,null);
+                if(i<x.Count) i++;
+            }
+            return i;
+        }
+
+        void VisualBasic(VbInput input) {
+            var scope=new List<Guard>(); Method fn=null;
+            bool inEnum=false;
+            foreach(var st in input.Body) {
+                var seq=Lex(st.Text,st.Line);
+                string owner=Key(st.Owner);
+                if(VbMethodEnd.IsMatch(st.Code)) { fn=null; scope.Clear(); continue; }
+                if(VbContainerEnd.IsMatch(st.Code)) { inEnum=false; continue; }
+                var cls=VbContainer.Match(st.Code);
+                if(cls.Success) { inEnum=Key(cls.Groups[1].Value)=="enum"; continue; }
+                if(inEnum) { enums.Add(Join(owner,seq.At(0))); continue; }
+                var header=VbMethod.Match(st.Code);
+                if(header.Success) {
+                    int p=seq.Pos("(");
+                    fn=Start(owner,Key(header.Groups[2].Value),p<0?new Seq():seq[p].Body);
+                    scope.Clear(); continue;
+                }
+                foreach(var x in seq.Split(":")) {
+                    string op=x.At(0);
+                    if(op=="next" || op=="end" && (x.At(1)=="if" || x.At(1)=="select")) {
+                        if(scope.Count>0) scope.RemoveAt(scope.Count-1);
+                        continue;
+                    }
+                    if(op=="for") {
+                        var h=Add(x,owner,fn,scope,st);
+                        scope.Add(new Guard {Loop=true,Test=x.Part(1),Header=h}); continue;
+                    }
+                    if(op=="select" && x.At(1)=="case") { scope.Add(new Guard {Test=x.Part(2)}); continue; }
+                    if(op=="case" && scope.Count>0) {
+                        var prev=scope.Last(); var list=new List<Seq>(prev.Exclude);
+                        if(prev.Choice!=null) list.Add(prev.Choice);
+                        scope[scope.Count-1]=new Guard {Switch=true,Test=prev.Test,Choice=x.At(1)=="else"?null:x.Part(1),Exclude=list};
+                        continue;
+                    }
+                    if(op=="if" || op=="elseif" || op=="else") {
+                        int end=x.Pos("then"); var g=new Guard();
+                        if(op!="if" && scope.Count>0) {
+                            var prev=scope.Last(); scope.RemoveAt(scope.Count-1);
+                            g.Exclude.AddRange(prev.Exclude);
+                            if(prev.Test!=null) g.Exclude.Add(prev.Test);
+                        }
+                        if(op!="else") g.Test=x.Part(1,end);
+                        if(end>0 && end<x.Count-1) Add(x.Part(end+1),owner,fn,new List<Guard>(scope){g},st);
+                        else scope.Add(g);
+                        continue;
+                    }
+                    Add(x,owner,fn,scope,st);
+                }
+            }
+        }
+        Site Add(Seq x,string owner,Method fn,List<Guard> scope,Statement st) {
+            if(x.Count==0) return null;
+            var site=new Site {File=file,Owner=owner,Fn=fn,Code=x,Scope=scope.ToArray(),Original=st};
+            sites.Add(site);
+            if(fn!=null) fn.Body.Add(site);
+            if(Regex.IsMatch(x.At(0),@"^(break|return|throw|continue|exit|goto|yield)$"))
+                foreach(var g in scope.Where(g=>g.Loop))
+                    if(x.At(0)!="break" || !scope.SkipWhile(s=>s!=g).Any(s=>s.Switch)) g.Unsafe=true;
+            int eq=x.Pos("="), name=-1;
+            string type="";
+            if(vb) {
+                int k=0;
+                while(Regex.IsMatch(x.At(k),"^(public|private|friend|shared|protected|readonly|static|dim|const|shadows)$")) k++;
+                if(k>0 && Id(x.At(k)) && x.At(k)!="sub" && x.At(k)!="function") {
+                    name=k;
+                    int a=x.Pos("as");
+                    if(a>=0) {
+                        type=x.At(a+1);
+                        if(type=="new") {eq=a; type=x.At(a+2);}
+                    }
+                }
+            } else {
+                int last=(eq<0?x.Count:eq)-1;
+                if(last>0 && Id(x.At(last)) && (Id(x.At(last-1)) || x.At(last-1)=="[" || x.At(last-1)==">") &&
+                    x.At(0)!="return" && x.At(0)!="throw") {
+                    name=last; type=x.At(last-1);
+                }
+            }
+            if(name>=0) defs.Add(new Def {Name=x.At(name),Site=site,Type=type,
+                Frozen=fn!=null || x.Pos("const")>=0 || x.Pos("readonly")>=0,
+                Expr=eq<0?new Seq():x.Part(eq+1)});
+            FindCalls(site,x);
+            return site;
+        }
+        void FindCalls(Site site,Seq x) {
+            for(int i=0;i<x.Count;i++) {
+                var t=x[i];
+                if(t.Body==null) continue;
+                int n=i-1;
+                if(vb && x.At(n)=="(" && x[n].Body.At(0)=="of") n--;
+                if(!vb && x.At(n)==">") { while(n>=0 && x.At(n)!="<") n--; n--; }
+                if(t.S=="(" && Id(x.At(n)) && x.At(n)!="#literal" && x.At(n-1)!="new" &&
+                    (x.At(n-1)=="." || !Control.IsMatch(x.At(n))) && x.At(n)!="foreach" &&
+                    (!vb || t.Body.At(0)!="of")) {
+                    int r=n;
+                    while(r>=2 && (x.At(r-1)=="." || x.At(r-1)=="?.") && Id(x.At(r-2))) r-=2;
+                    if(x.At(r-1)!="new") calls.Add(new CallSite {Site=site,Name=x.At(n),Raw=x[n].Raw,
+                        Receiver=r==n?"":Key(x.Part(r,n-1).Text),Line=x[n].Line,Args=t.Body.Split()});
+                }
+                FindCalls(site,t.Body);
+            }
+        }
+        bool SameOwner(string owner,string qualifier) {
+            return owner==qualifier || owner.EndsWith("."+qualifier,StringComparison.Ordinal);
+        }
+        bool Local(string name) { return name=="" || name==(vb?"me":"this"); }
+        Def Lookup(Site site,string name) {
+            int dot=name.LastIndexOf('.');
+            string prefix=dot<0?"":name.Substring(0,dot);
+            string key=name.Substring(dot+1);
+            if(dot<0 && site.Fn!=null) {
+                var locals=defs.Where(d=>d.Site.Fn==site.Fn && d.Name==key).Take(2).ToArray();
+                if(locals.Length>1) throw new Unproven("MULTI_ASSIGN");
+                if(locals.Length==1) return locals[0];
+            }
+            var fields=defs.Where(d=>d.Site.Fn==null && d.Name==key &&
+                (Local(prefix)?d.Site.Owner==site.Owner:SameOwner(d.Site.Owner,prefix))).Take(2).ToArray();
+            return fields.Length==1?fields[0]:null;
+        }
+        static IEnumerable<Token> Flat(Seq x) {
+            foreach(var t in x) {
+                yield return t;
+                if(t.Body!=null) foreach(var child in Flat(t.Body)) yield return child;
+            }
+        }
+        bool Changed(Site st,string name) {
+            var x=st.Code;
+            for(int i=0;i<x.Count;i++) {
+                if(x.At(i)!=name) continue;
+                if(i>0 && x.At(i-1)=="." && i>=2 && x.At(i-2)!="this" && x.At(i-2)!="me" &&
+                   !defs.Any(d=>d.Name==name && d.Site.Fn==null && SameOwner(d.Site.Owner,x.At(i-2)))) continue;
+                if(x.At(i-1)=="out" || x.At(i-1)=="ref" || x.At(i-1)=="++" || x.At(i-1)=="--") return true;
+                int j=i+1;
+                if(x.At(j)=="[" || vb && x.At(j)=="(") j++;
+                if(x.At(j)==".") {
+                    if(Regex.IsMatch(x.At(j+1),@"^(add|insert|clear|remove\w*|sort|reverse|addrange)$",RegexOptions.IgnoreCase)) return true;
+                    j+=2;
+                }
+                if(Regex.IsMatch(x.At(j),@"^([+\-*/%&|^]?=|\+\+|--)$") && (!vb || i==0 || x.At(i-1)==".")) return true;
+            }
+            return false;
+        }
+        void Bind() {
+            foreach(var c in calls) {
+                string owner=c.Site.Owner;
+                if(!Local(c.Receiver)) {
+                    var receiver=defs.FirstOrDefault(d=>d.Name==c.Receiver && d.Site.Owner==owner && (d.Site.Fn==null || d.Site.Fn==c.Site.Fn));
+                    owner=receiver==null?c.Receiver:receiver.Type;
+                    if(receiver!=null && (owner=="var" || owner=="") && receiver.Expr.At(0)=="new")
+                        owner=receiver.Expr.At(1);
+                }
+                var candidates=methods.Where(f=>f.Name==c.Name && SameOwner(f.Owner,owner)).ToList();
+                c.Shadow=candidates.Count!=0;
+                var exact=candidates.Where(f=>f.Args.Count==c.Args.Count).ToArray();
+                if(exact.Length==1) {
+                    c.Target=exact[0]; c.Target.Callers.Add(c);
+                }
+            }
+            foreach(var d in defs) {
+                var body=d.Site.Fn==null?sites.Where(s=>s.Owner==d.Site.Owner || s.Code.Pos(d.Name)>0 && s.Code.At(s.Code.Pos(d.Name)-1)=="."):d.Site.Fn.Body;
+                foreach(var s in body) {
+                    if(s==d.Site || !Changed(s,d.Name)) continue;
+                    if(d.Site.Fn!=null && d.Expr.Count==0 && s.Code.At(0)==d.Name && s.Code.At(1)=="=" && s.Scope.Length==0) {
+                        d.Expr=s.Code.Part(2); d.Site=s;
+                    } else d.Dirty=true;
+                }
+            }
+            // A readonly reference does not freeze the contents of an array
+            // or List. Invalidate its source when a direct alias mutates it.
+            foreach(var d in defs.Where(d=>d.Expr.Count==1 && Id(d.Expr.At(0)) && d.Expr.At(0)!="#literal")) {
+                try { d.Alias=Lookup(d.Site,d.Expr.At(0)); }
+                catch(Unproven) { d.Dirty=true; }
+            }
+            foreach(var d in defs.Where(d=>d.Dirty && d.Alias!=null)) {
+                var a=d.Alias;
+                for(int n=0;n<32 && a!=null;n++,a=a.Alias)
+                    if(a.Expr.Pos("{")>=0) a.Dirty=true;
+            }
+        }
+        bool ByRef(Site site,string name) {
+            foreach(var c in calls.Where(c=>site.Fn==null?c.Site.Owner==site.Owner:c.Site.Fn==site.Fn))
+                for(int i=0;i<c.Args.Count;i++) {
+                    var a=c.Args[i];
+                    if((a.At(0)=="ref" || a.At(0)=="out" || vb && c.Target!=null && c.Target.Ref.Contains(i))
+                        && Flat(a).Any(t=>t.S==name)) return true;
+                }
+            return false;
+        }
+        // Values are typed so arithmetic cannot accidentally concatenate digits or
+        // turn a bare integer into an address. Environments belong to one path.
+        sealed class Row : Dictionary<string,object> {}
+        sealed class Table : List<object> {
+            public readonly List<string> Origins=new List<string>();
+        }
+        sealed class Env : Dictionary<string,object> {
+            public string Trace="";
+            public int Steps;
+            public Env() {}
+            public Env(Env other):base(other) { Trace=other.Trace; }
+        }
+        sealed class Kind {
+            public string Name;
+            public override string ToString() { return Name; }
+        }
+        static int Num(object o) { Check(o is int); return (int)o; }
+        static bool Bool(object o) { Check(o is bool,"GUARD_UNKNOWN"); return (bool)o; }
+        static string Str(object o) {
+            Check(o is string || o is int || o is bool || o is Kind);
+            return Convert.ToString(o,CultureInfo.InvariantCulture);
+        }
+        static int ParseNumber(string s) {
+            int n; Check(Int32.TryParse(s,NumberStyles.Integer,CultureInfo.InvariantCulture,out n),"OVERFLOW"); return n;
+        }
+        object Literal(string raw,Site st,Env env,int depth) {
+            int p=raw.IndexOf('"');
+            Check(p>=0 && raw[0]!='\'');
+            bool verb=vb || raw.Substring(0,p).Contains("@");
+            int n=1;
+            if(!verb) while(p+n<raw.Length && raw[p+n]=='"') n++;
+            if(n<3) n=1;
+            Check(raw.Length>=p+2*n && raw.EndsWith(new string('"',n)));
+            string s=raw.Substring(p+n,raw.Length-p-2*n);
+            if(verb) s=s.Replace("\"\"","\"");
+            else if(n==1) {
+                Check(!Regex.IsMatch(s,@"\\[^\\rnt""0]"));
+                s=Regex.Unescape(s);
+            } else if(s.StartsWith("\n")) {
+                int last=s.LastIndexOf('\n'); Check(last>0);
+                string indent=s.Substring(last+1);
+                Check(indent.Trim()=="");
+                var lines=s.Substring(1,last-1).Split('\n');
+                Check(lines.All(l=>l.StartsWith(indent)));
+                s=String.Join("\n",lines.Select(l=>l.Substring(indent.Length)));
+            }
+            if(!raw.Substring(0,p).Contains("$")) return s;
+            Check(!raw.StartsWith("$$"));
+            var b=new StringBuilder();
+            for(int i=0;i<s.Length;i++) {
+                if((s[i]=='{' || s[i]=='}') && i+1<s.Length && s[i+1]==s[i]) { b.Append(s[i++]); continue; }
+                if(s[i]!='{') { b.Append(s[i]); continue; }
+                int end=s.IndexOf('}',i+1); Check(end>i+1);
+                var part=s.Substring(i+1,end-i-1).Split(':');
+                var val=Eval(Lex(part[0],0),st,env,depth+1);
+                if(part.Length==1) b.Append(Str(val));
+                else {
+                    Check(part.Length==2 && Regex.IsMatch(part[1],"^(0{1,12}|[Dd][0-9])$"));
+                    b.Append(Num(val).ToString(part[1],CultureInfo.InvariantCulture));
+                }
+                i=end;
+            }
+            return b.ToString();
+        }
+
+        static readonly string[][] Operators={
+            new[]{"||","orelse"},new[]{"&&","andalso"},new[]{"==","!=","=","<>",">","<",">=","<="},
+            new[]{"&"},new[]{"+","-"},new[]{"*","/","%","mod","\\"}
+        };
+        object Binary(object l,string op,object r) {
+            checked {
+                switch(op) {
+                    case "||": case "orelse": return Bool(l)||Bool(r);
+                    case "&&": case "andalso": return Bool(l)&&Bool(r);
+                    case "==": case "=": return Equal(l,r);
+                    case "!=": case "<>": return !Equal(l,r);
+                    case ">": return Num(l)>Num(r);
+                    case "<": return Num(l)<Num(r);
+                    case ">=": return Num(l)>=Num(r);
+                    case "<=": return Num(l)<=Num(r);
+                    case "&": Check(vb); return Str(l)+Str(r);
+                    case "+": if(l is string || r is string) {
+                        Check(!vb || l is string && r is string); return Str(l)+Str(r);
+                    }
+                    return Num(l)+Num(r);
+                    case "-": return Num(l)-Num(r);
+                    case "*": return Num(l)*Num(r);
+                    case "/": case "\\": Check(Num(r)!=0 && (!vb || op=="\\" || Num(l)%Num(r)==0)); return Num(l)/Num(r);
+                    default: Check(Num(r)!=0); return Num(l)%Num(r);
+                }
+            }
+        }
+        static bool Equal(object l,object r) {
+            Check(l.GetType()==r.GetType(),"GUARD_UNKNOWN");
+            return l is Kind?Str(l)==Str(r):l.Equals(r);
+        }
+        object Eval(Seq x,Site st,Env env,int depth=0) {
+            Check(depth<36 && ++env.Steps<4096,"EXPRESSION_LIMIT");
+            Check(x.Count>0);
+            var first=x[0]; int last=x.Count-1;
+            if(first.S=="new" || first.S=="{") return Construct(x,st,env,depth);
+            if(x.Count==1) {
+                if(first.S=="#literal" && first.Raw.Contains("\"")) return Literal(first.Raw,st,env,depth);
+                if(first.S=="(") return Eval(first.Body,st,env,depth+1);
+                if(first.S=="true" || first.S=="false") return first.S=="true";
+                if(DecimalDigits.IsMatch(first.S)) return ParseNumber(first.S);
+                if(vb && (first.S=="vbcr" || first.S=="vbcrlf" || first.S=="vblf")) return first.S=="vbcr"?"\r":first.S=="vblf"?"\n":"\r\n";
+            }
+            Check(x.Pos("?")<0,"GUARD_UNKNOWN");
+            foreach(var ops in Operators) for(int i=last-1;i>0;i--) {
+                string op=x.At(i);
+                if(!ops.Contains(op) || op=="=" && !vb) continue;
+                if((op=="+" || op=="-") && Operators.Any(set=>set.Contains(x.At(i-1)))) continue;
+                var left=Eval(x.Part(0,i),st,env,depth+1);
+                var right=Eval(x.Part(i+1),st,env,depth+1);
+                var result=Binary(left,op,right);
+                Check(!(result is string) || ((string)result).Length<=131072,"EXPRESSION_LIMIT");
+                return result;
+            }
+            if(first.S=="-" || first.S=="+") return checked((first.S=="-"?-1:1)*Num(Eval(x.Part(1),st,env,depth+1)));
+            if(first.S=="!" || first.S=="not") return !Bool(Eval(x.Part(1),st,env,depth+1));
+            if(x.At(last)=="(" || x.At(last)=="[") {
+                var b=x[last].Body;
+                string callee=x.Part(0,last).Text.ToLowerInvariant();
+                if(callee.EndsWith(".tostring") && last>2 && b.Count==0)
+                    return Str(Eval(x.Part(0,last-2),st,env,depth+1));
+                if(callee=="cint" || callee=="convert.toint32" || callee=="int.parse" || callee=="cstr") {
+                    string val=Str(Eval(b,st,env,depth+1));
+                    if(callee=="cstr") return val;
+                    return ParseNumber(val);
+                }
+                if(callee.EndsWith("ascii.getbytes")) return Eval(b,st,env,depth+1);
+                Check(last>0 && (x.At(last)=="[" || vb) && b.Count>0);
+                var items=Eval(x.Part(0,last),st,env,depth+1) as Table;
+                object size;
+                Check(items!=null && b.Count==1 && env.TryGetValue("#full:"+b.At(0),out size) && Num(size)==items.Count,"RANGE_UNKNOWN");
+                int index=Num(Eval(b,st,env,depth+1));
+                Check(index>=0 && index<items.Count,"RANGE_UNKNOWN");
+                string source=" table-enumerated table="+items.Origins[index];
+                if(!env.Trace.Contains(source)) env.Trace+=source;
+                return items[index];
+            }
+            string path=Key(x.Text);
+            object value;
+            Check(VbRef.IsMatch(path) || x.At(last-1)==".");
+            if(env.TryGetValue(path,out value)) {
+                Check(value!=null,"PARAMETER_OPEN"); return value;
+            }
+            if(st.Fn!=null && st.Fn.Args.Contains(path)) {
+                Check(!st.Fn.Body.Any(s=>Changed(s,path)) && !ByRef(st,path) && !st.Fn.Ref.Contains(st.Fn.Args.IndexOf(path)),"MULTI_ASSIGN");
+                throw new Unproven("PARAMETER_REQUIRED");
+            }
+            if(path=="Environment.NewLine" || vb && path=="environment.newline") return "\r\n";
+            var d=Lookup(st,path);
+            if(d!=null && !env.ContainsKey(x.At(0))) {
+                Check(d.Frozen,"MUTABLE_FIELD");
+                Check(!d.Dirty && !ByRef(d.Site,d.Name),"MULTI_ASSIGN");
+                if(d.Site.Fn!=null) Check(d.Site.Fn.Body.IndexOf(d.Site)<d.Site.Fn.Body.IndexOf(st) &&
+                    d.Site.Scope.SequenceEqual(st.Scope.Take(d.Site.Scope.Length)));
+                if(d.Site.Fn!=null) return Eval(d.Expr,d.Site,env,depth+1);
+                var fields=new Env {Steps=env.Steps};
+                object fieldValue=Eval(d.Expr,d.Site,fields,depth+1);
+                env.Steps=fields.Steps;
+                return fieldValue;
+            }
+            if(x.At(last-1)==".") {
+                var member=x.At(last);
+                var provider=KeyenceDeviceMember.Match(path);
+                string prefix=Key(x.Part(0,last-1).Text);
+                if(!env.ContainsKey(first.S) && Lookup(st,first.S)==null && (st.Fn==null || !st.Fn.Args.Contains(first.S))) {
+                    if(provider.Success) return new Kind {Name=provider.Groups[1].Value.ToUpperInvariant()};
+                    if(KnownKind.IsMatch(member) && (enums.Any(e=>SameOwner(e,path)) ||
+                        Enumish.IsMatch(prefix) && !enums.Any(e=>e.Contains(prefix+"."))))
+                        return new Kind {Name=member.ToUpperInvariant()};
+                }
+                var obj=Eval(x.Part(0,last-1),st,env,depth+1);
+                var row=obj as Row;
+                if(row!=null && row.TryGetValue(member,out value)) return value;
+                if(obj is Table && (member==Key("Length") || member==Key("Count"))) return ((Table)obj).Count;
+            }
+            throw new Unproven(External.IsMatch(path)?"EXTERNAL_INPUT":"NON_CONSTANT_BASE");
+        }
+        object Construct(Seq x,Site st,Env env,int depth) {
+            int brace=x.Pos("{"), par=x.Pos("(");
+            bool collection=x.At(0)=="{" || x.Pos("[")>=0 || x.Pos("from")>=0 || x.Pos("<")>=0 ||
+                vb && brace>=0 && x.Pos("with")<0;
+            if(collection) {
+                Check(brace>=0 && brace==x.Count-1,"TABLE_DYNAMIC");
+                var entries=x[brace].Body.Split();
+                Check(entries.Count<=256,"EXPANSION_LIMIT");
+                var table=new Table();
+                foreach(var entry in entries) {
+                    table.Add(Eval(entry,st,env,depth+1));
+                    table.Origins.Add(st.File+":"+entry[0].Line);
+                }
+                return table;
+            }
+            var row=new Row();
+            if(par>=0 && x[par].Body.Count!=0) {
+                var values=x[par].Body.Split();
+                string type=x.At(par-1);
+                var candidates=methods.Where(f=>SameOwner(f.Owner,type) && f.Name==(vb?"new":type) && f.Args.Count==values.Count).ToArray();
+                Check(candidates.Length==1,"TABLE_CONSTRUCTOR");
+                var ctor=candidates[0];
+                foreach(var line in ctor.Body) {
+                    var a=line.Code; int eq=a.Pos("=");
+                    int slot=ctor.Args.IndexOf(a.At(eq+1));
+                    Check((eq==1 || eq==3 && Local(a.At(0))) && eq+2==a.Count && slot>=0 && !row.ContainsKey(a.At(eq-1)),"TABLE_CONSTRUCTOR");
+                    row.Add(a.At(eq-1),Eval(values[slot],st,env,depth+1));
+                }
+            }
+            if(brace>=0) foreach(var a in x[brace].Body.Split()) {
+                int eq=a.Pos("=");
+                Check(eq==1 || vb && eq==2 && a.At(0)==".","TABLE_DYNAMIC");
+                row[a.At(eq-1)]=Eval(a.Part(eq+1),st,env,depth+1);
+            }
+            Check(row.Count>0,"TABLE_CONSTRUCTOR");
+            return row;
+        }
+        bool MatchGuard(Guard g,Site st,Env env) {
+            if(g.Choice!=null) return Equal(Eval(g.Test,st,env),Eval(g.Choice,st,env));
+            if(g.Switch) {
+                var selector=Eval(g.Test,st,env);
+                return !g.Exclude.Any(q=>Equal(selector,Eval(q,st,env)));
+            }
+            return !g.Exclude.Any(q=>Bool(Eval(q,st,env))) && (g.Test==null || Bool(Eval(g.Test,st,env)));
+        }
+        IEnumerable<Env> Loop(Guard g,Site st,Env env) {
+            var x=g.Test;
+            Check(!g.Unsafe,"GUARD_UNKNOWN");
+            bool each=vb?x.At(0)=="each":g.Header.Code.At(0)=="foreach";
+            int sep=x.Pos(each?"in":"=");
+            Check(sep>0,"RANGE_UNKNOWN");
+            string name=x.At(vb?(each?1:0):sep-1);
+            Check(!ByRef(st,name) && !sites.Any(s=>s.Scope.Contains(g) && Changed(s,name)),"RANGE_UNKNOWN");
+            if(each) {
+                var items=Eval(x.Part(sep+1),g.Header,env) as Table;
+                Check(items!=null,"TABLE_UNKNOWN");
+                for(int i=0;i<items.Count;i++) {
+                    var row=new Env(env);
+                    row[name]=items[i];
+                    row.Trace+=" table-enumerated table="+items.Origins[i]+" index="+i;
+                    yield return row;
+                }
+                yield break;
+            }
+            int low,high,step; bool full=false;
+            if(vb) {
+                int to=x.Pos("to"), k=x.Pos("step"); Check(to>sep && (k<0 || k>to),"RANGE_UNKNOWN");
+                low=Num(Eval(x.Part(sep+1,to),g.Header,env));
+                high=Num(Eval(x.Part(to+1,k),g.Header,env));
+                step=k<0?1:Num(Eval(x.Part(k+1),g.Header,env));
+                full=x.Part(to+1,k).Any(t=>t.S=="length" || t.S=="count");
+            } else {
+                var parts=x.Split(";"); Check(parts.Count==3 && sep<parts[0].Count,"RANGE_UNKNOWN");
+                var test=parts[1]; var inc=parts[2];
+                Check(test.At(0)==name && Regex.IsMatch(test.At(1),@"^[<>]=?$"),"RANGE_UNKNOWN");
+                low=Num(Eval(parts[0].Part(sep+1),g.Header,env));
+                high=Num(Eval(test.Part(2),g.Header,env));
+                full=test.Any(t=>t.S=="Length" || t.S=="Count");
+                if(inc.Count==2 && inc.Pos(name)>=0 && (inc.Pos("++")>=0 || inc.Pos("--")>=0))
+                    step=inc.Pos("++")>=0?1:-1;
+                else {
+                    Check(inc.At(0)==name && (inc.At(1)=="+=" || inc.At(1)=="-="),"RANGE_UNKNOWN");
+                    step=checked((inc.At(1)=="+="?1:-1)*Num(Eval(inc.Part(2),g.Header,env)));
+                }
+                Check((step>0)==test.At(1).StartsWith("<"),"RANGE_UNKNOWN");
+                high=checked(high+(test.At(1)=="<"?-1:test.At(1)==">"?1:0));
+            }
+            Check(step!=0 && (!full || low==0 && step==1),"RANGE_UNKNOWN");
+            Check(((long)high-low)/step<256,"EXPANSION_LIMIT");
+            for(long i=low;step>0?i<=high:i>=high;i+=step) {
+                var next=new Env(env) {Trace=env.Trace+" loop-enumerated "+name+"="+i};
+                next[name]=(int)i;
+                if(full) next["#full:"+name]=checked(high+1);
+                yield return next;
+            }
+        }
+
+        static readonly Regex External=Rx(@"config|setting|environment|input|textbox|\.text\b|readline|argv|args\b|\.json|load\w*\(");
+        static readonly Regex Noise=Rx(@"(?:^|\.)(?:\w*(?:logger|logging|console|messagebox|exception|debug|trace|dialog|textbox|label|file|streamreader|streamwriter|database|sql|error|screen|display|window|form|toast|statusbar)\w*|log|db|ui|view|writer|reader|path|directory|eventlog|audit)(?:\.|$)|(?:^|\.)(?:log\w*|show\w*|print\w*|writeline|warn\w*|info|reporterror|raiseerror|execute\w*query|writ[e]alltext|append\w*text)$");
+        static readonly Regex Transport=Rx(@"^(?:Send(?:Async|Command|Text|Line|Data)?|Transact|Transmit|Exchange|Query|Request|ExecuteCommand|Command|SendReceive)$");
+        static readonly Regex CommandHead=Rx(@"^(?:RD[SE]?|WR[SE]?|STS?|RSS?)\b");
+        static readonly Regex CommandAddress=new Regex(@"^((?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z)[0-9]+)(?:\.([USDLH]))?$");
+        sealed class Hit {
+            public string Address,Mode,Trace;
+        }
+        static Hit Command(string text) {
+            var a=text.TrimEnd('\r','\n').Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries);
+            if(a.Length==0 || !CommandHead.IsMatch(a[0])) return null;
+            Check(a.Length>=2 && Regex.IsMatch(a[0],"^(RD[SE]?|WR[SE]?|STS?|RSS?)$"),"COMMAND_FORMAT");
+            var m=CommandAddress.Match(a[1]);
+            Check(m.Success,"COMMAND_ADDRESS");
+            string address=m.Groups[1].Value;
+            bool force=a[0].StartsWith("ST") || a[0].StartsWith("RS"), write=a[0].StartsWith("WR");
+            if(force) Check(!m.Groups[2].Success && Regex.IsMatch(address,a[0].Length==2?@"^(R|B|MR|LR|CR|T|C)\d":@"^(R|B|MR|LR|CR)\d"),"COMMAND_ADDRESS");
+            int count=1,start=2;
+            if(a[0].Length==3) {
+                Check(a.Length>=3 && DecimalDigits.IsMatch(a[2]),"COMMAND_COUNT");
+                count=ParseNumber(a[2]); Check(count>0,"COMMAND_COUNT"); start++;
+            }
+            Check(a.Length-start==(write?count:0),"COMMAND_FORMAT");
+            if(write) Check(a.Skip(start).All(v=>Regex.IsMatch(v,m.Groups[2].Value=="H"?"^[0-9A-F]{1,4}$":@"^[+-]?[0-9]+$")),"COMMAND_FORMAT");
+            return new Hit {Address=address,Mode=write || force?"write":"read",Trace=" command="+a[0]+" count="+count};
+        }
+        bool Known(CallSite c) { return !c.Shadow && VbAny.IsMatch(c.Raw+"("); }
+        bool Relevant(CallSite c) {
+            return Known(c) || Transport.IsMatch(c.Name) || c.Args.Any(a=>DeviceArg(a.Text) ||
+                Regex.IsMatch(a.Text,@"\b(?:config\w*|settings|input)\.(?:address|device|tag|command)\b",RegexOptions.IgnoreCase) ||
+                Regex.IsMatch(a.Text,@"(?:^|[^\w])(?:DM|EM|MR|LR|CR|FM|ZF)\b|""(?:RD[SE]?|WR[SE]?|STS?|RSS?)\s",RegexOptions.IgnoreCase));
+        }
+        // A write data value may be supplied at runtime. Only accept a hole
+        // after the complete address and count, never in the header itself.
+        Hit WritePrefix(Seq a,Site st,Env env) {
+            if(a.Count==0 || a.At(0)!="#literal") return null;
+            string raw=a[0].Raw;
+            if(!Regex.IsMatch(raw,@"^[$@]*""WRS? ")) return null;
+            string prefix;
+            if(raw.Contains("{") && raw.StartsWith("$")) {
+                int hole=raw.LastIndexOf('{');
+                if(!Regex.IsMatch(raw.Substring(hole),@"^\{\w+(?:\.\w+)*\}(?:\\r)?""$")) return null;
+                prefix=Literal(raw.Substring(0,hole)+"\"",st,env,0) as string;
+            } else {
+                if(a.Count<3 || a.At(1)!=(vb?"&":"+") || !VbRef.IsMatch(a.Part(2).Text)) return null;
+                prefix=Literal(raw,st,env,0) as string;
+            }
+            if(prefix==null || !prefix.EndsWith(" ")) return null;
+            var fields=prefix.TrimEnd().Split(' ');
+            if(fields.Length<2 || !CommandAddress.IsMatch(fields[1])) return null;
+            int count=1;
+            if(fields[0]=="WRS") {
+                if(fields.Length<3 || !DecimalDigits.IsMatch(fields[2])) return null;
+                count=ParseNumber(fields[2]);
+            }
+            if(fields.Length!=(fields[0]=="WRS"?3:2) || count<1) return null;
+            return new Hit {Address=CommandAddress.Match(fields[1]).Groups[1].Value,Mode="write",
+                Trace=" command="+fields[0]+" count="+count+" dynamic-data"};
+        }
+        Hit Resolve(CallSite c,Env env) {
+            bool known=Known(c);
+            string mode=!known?"registered":c.Name.StartsWith("read",StringComparison.OrdinalIgnoreCase)?"read":"write";
+            var values=new object[c.Args.Count]; string reason=null;
+            for(int i=0;i<c.Args.Count;i++) {
+                var a=c.Args[i];
+                try {
+                    values[i]=Eval(a,c.Site,env);
+                    var literal=values[i] as string;
+                    if(literal!=null && (Device.IsMatch(literal) || CommandHead.IsMatch(literal))) break;
+                    if(i>0 && values[i-1] is Kind && (values[i] is int || literal!=null)) break;
+                } catch(Unproven ex) {
+                    var write=WritePrefix(a,c.Site,env);
+                    if(write!=null) return write;
+                    if(ex.Message=="PARAMETER_REQUIRED") throw;
+                    if(reason==null) reason=External.IsMatch(a.Text)?"EXTERNAL_INPUT":ex.Message;
+                }
+            }
+            for(int i=0;i<values.Length;i++) {
+                var text=values[i] as string;
+                if(text!=null && CommandHead.IsMatch(text)) return Command(text);
+                if(text!=null && Device.IsMatch(text)) {
+                    Check(!TextApi.IsMatch(c.Name) || !known,"DEVICE_UNKNOWN");
+                    return new Hit {Address=text,Mode=i==0?mode:"registered",Trace=""};
+                }
+                if(text!=null && Transport.IsMatch(c.Name)) {
+                    var unsupported=Regex.Match(text,@"^[A-Za-z]+ +("+DevicePattern+@")(?: |$)");
+                    if(unsupported.Success) return new Hit {Address=unsupported.Groups[1].Value,Mode="registered",Trace=" unknown-command"};
+                }
+                var kind=values[i] as Kind;
+                if(kind==null && text!=null && KnownKind.IsMatch(text)) kind=new Kind {Name=text.ToUpperInvariant()};
+                if(kind==null) continue;
+                Check(values.OfType<Kind>().Count()<=1,"AMBIGUOUS_DEVICE");
+                int ix=i+1;
+                if(i==1 && values[0]!=null && DecimalDigits.IsMatch(Str(values[0]))) ix=0;
+                Check(ix<values.Length && values[ix]!=null && DecimalDigits.IsMatch(Str(values[ix])),reason??"NON_CONSTANT_BASE");
+                return new Hit {Address=kind.Name+Str(values[ix]),Mode=i<=1?mode:"registered",Trace=" split-args"};
+            }
+            if(known || Relevant(c) && reason!=null || values.Any(v=>v is Kind))
+                throw new Unproven(reason??"NON_CONSTANT_BASE");
+            return null;
+        }
+        IEnumerable<Env> Paths(Site st,Env input) {
+            var paths=new List<Env> {input};
+            foreach(var g in st.Scope) {
+                var next=new List<Env>();
+                foreach(var env in paths) {
+                    if(g.Loop) next.AddRange(Loop(g,st,env));
+                    else if(MatchGuard(g,st,env)) next.Add(env);
+                    Check(next.Count<=256,"EXPANSION_LIMIT");
+                }
+                paths=next;
+            }
+            return paths;
+        }
+        // Follow parameters only on demand. A caller that supplies a dynamic
+        // argument contributes a failed path at the inner device call.
+        void Visit(CallSite c,Action<Env> use,Action<string> fail,int depth) {
+            Check(depth<8,"PARAMETER_OPEN");
+            try {
+                foreach(var env in Paths(c.Site,new Env())) use(env);
+                return;
+            } catch(Unproven ex) { if(ex.Message!="PARAMETER_REQUIRED") throw; }
+            var f=c.Site.Fn;
+            Check(f!=null && f.Callers.Count!=0,"PARAMETER_OPEN");
+            foreach(var caller in f.Callers) {
+                try {
+                    Visit(caller,delegate(Env parent) {
+                        var bound=new Env {Trace=parent.Trace+" via-parameter caller="+caller.Site.File+":"+caller.Line};
+                        for(int j=0;j<f.Args.Count;j++) {
+                            object val=null; string name=f.Args[j];
+                            if(!f.Ref.Contains(j) && !ByRef(c.Site,name) && !f.Body.Any(s=>Changed(s,name))) {
+                                try { val=Eval(caller.Args[j],caller.Site,parent); }
+                                catch(Unproven ex) { if(ex.Message=="PARAMETER_REQUIRED") throw; }
+                            }
+                            bound[name]=val;
+                        }
+                        foreach(var env in Paths(c.Site,bound)) use(env);
+                    },fail,depth+1);
+                } catch(Unproven ex) { fail(ex.Message); }
+            }
+        }
+        bool Legacy(CallSite c,bool qualified) {
+            if(!vb || c.Shadow || !Known(c) && !qualified) return false;
+            // Keep the V4 constructor/holder/ByRef proof for indexed VB tables.
+            var st=c.Site; var fn=st.Fn;
+            bool indexed=c.Args.Any(a=>Regex.IsMatch(a.Text,@"\(\w+\)\.\w+$"));
+            if(indexed && defs.Any(d=>c.Args.Any(a=>a.Pos(d.Name)>=0) &&
+                (d.Expr.Pos("from")>=0 || Flat(d.Expr).Any(t=>t.S=="with")))) return false;
+            if(!indexed && (st.Scope.Any(g=>!g.Loop || g.Test.At(0)=="each") ||
+                c.Args.Any(a=>a.Text.Contains("$\"") || CommandHead.IsMatch(a.Text.Trim('"')) || a.Pos("&")>=0) ||
+                fn!=null && fn.Body.Any(b=>b.Code.Any(t=>t.Raw.StartsWith("$\"") || t.S=="from" || t.S=="&")) ||
+                defs.Any(d=>d.Site.Owner==st.Owner && d.Site.Code.Pos("readonly")>=0 && d.Expr.Pos("{")<0) ||
+                fn!=null && fn.Callers.Any(k=>k.Site.Scope.Length>0 || k.Args.Any(a=>a.Text.Contains("$\""))) ||
+                !qualified && c.Args.Count==1 && fn!=null && fn.Args.Any(p=>c.Args.Any(a=>a.Pos(p)>=0)))) return false;
+            if(!qualified && c.Args.Any(a=>a.Count==1 && KnownKind.IsMatch(a.Text.Trim('"')))) return false;
+            if(c.Args.Any(a=>a.Count==1 && defs.Any(d=>d.Name==a.At(0) && d.Expr.Any(t=>t.S=="&" || t.Raw.StartsWith("$\""))))) return false;
+            string mode=!Known(c)?"registered":c.Name.StartsWith("read")?"read":"write";
+            return legacy.Resolve(st.Original,c.Line,c.Args.Select(a=>a.Text).ToList(),mode,c.Raw,side,qualified);
+        }
+        bool UsesParameter(Method fn,Seq expr,int depth) {
+            if(depth>12) return false;
+            foreach(var t in Flat(expr)) {
+                if(fn.Args.Contains(t.S) || t.S=="#literal" && fn.Args.Any(p=>Key(t.Raw).Contains("{"+p+"}"))) return true;
+                if(Id(t.S) && defs.Any(d=>d.Site.Fn==fn && d.Name==t.S && UsesParameter(fn,d.Expr,depth+1))) return true;
+            }
+            return false;
+        }
+        bool Process(CallSite c) {
+            bool qualified=c.Args.Any(a=>DeviceArg(a.Text));
+            if(!qualified && (Noise.IsMatch(Join(c.Receiver,c.Name)) ||
+                defs.Any(d=>d.Name==c.Receiver && d.Site.Owner==c.Site.Owner &&
+                     (d.Site.Fn==null || d.Site.Fn==c.Site.Fn) && Noise.IsMatch(d.Type)) ||
+                Regex.IsMatch(c.Name,@"^(ToString|CInt|CStr|ToInt32|GetBytes|nameof|GetType|Parse|Format|Concat)$",RegexOptions.IgnoreCase))) return false;
+            if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target && Noise.IsMatch(Join(inner.Receiver,inner.Name))) &&
+                !calls.Any(inner=>inner.Site.Fn==c.Target && !Noise.IsMatch(Join(inner.Receiver,inner.Name)))) return false;
+            if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target &&
+                (Known(inner) || inner.Target!=null || Transport.IsMatch(inner.Name)) &&
+                inner.Args.Any(a=>UsesParameter(c.Target,a,0)))) return false;
+            if(qualified && c.Args.Any(a=>NamedArgument.IsMatch(a.Text))) {
+                side.UnknownCall("UNSUPPORTED_ARGUMENTS",c.Site.File,c.Line,"registered",""); return true;
+            }
+            if(Legacy(c,qualified)) return true;
+            if(!Known(c) && c.Args.Count==0) return false;
+            var hits=new List<Hit>(); var failures=new List<string>();
+            bool relevant=Relevant(c);
+            try {
+                Visit(c,delegate(Env env) {
+                    var hit=Resolve(c,env);
+                    if(hit!=null) {
+                        hit.Trace+=env.Trace; hits.Add(hit);
+                        Check(hits.Count<=256,"EXPANSION_LIMIT");
+                    }
+                },reason=>failures.Add(reason),0);
+            } catch(Unproven ex) { hits.Clear(); failures.Clear(); failures.Add(ex.Message); }
+              catch(OverflowException) { hits.Clear(); failures.Clear(); failures.Add("OVERFLOW"); }
+            if(!relevant && hits.Count==0 && !c.Args.Any(a=>a.Any(t=>t.S=="#literal" && Device.IsMatch(t.Raw.Trim('"'))))) return false;
+            foreach(var h in hits) side.Add(h.Address,h.Mode,c.Site.File,c.Line,c.Raw+h.Trace);
+            if(hits.Count>0 && failures.Count>0) side.Partial++;
+            for(int j=0;j<failures.Count;j++) side.UnknownCall(failures[j],c.Site.File,c.Line,"","",j==0);
+            return hits.Count+failures.Count>0;
+        }
+        public void Scan(List<VbInput> files) {
+            var skipped=new HashSet<string>(); var parsed=new HashSet<string>();
+            foreach(var input in files) {
+                file=input.Relative;
+                try {
+                    if(vb) VisualBasic(input);
+                    else CSharp(Lex(input.Content.Replace("\r\n","\n").Replace('\r','\n'),1),"",null,new List<Guard>(),0);
+                } catch(Unproven ex) { skipped.Add(file); side.Notice(ex.Message,file,0); }
+                  catch(RegexMatchTimeoutException) { skipped.Add(file); side.Notice("PATTERN_LIMIT",file,0); }
+            }
+            Bind();
+            foreach(var call in calls) {
+                try { if(Process(call)) parsed.Add(call.Site.File); }
+                catch(RegexMatchTimeoutException) { side.UnknownCall("PATTERN_LIMIT",call.Site.File,call.Line,"",""); }
+            }
+            foreach(var input in files) {
+                if(skipped.Contains(input.Relative)) side.Skipped++;
+                else if(parsed.Contains(input.Relative)) side.Parsed++;
+                else { side.Unsupported++; side.Notice("NO_KNOWN_APP_CALLS",input.Relative,0); }
+            }
+        }
+    }
+}
