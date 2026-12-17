@@ -549,10 +549,24 @@ internal static partial class PulsarProbe {
             public string Name;
             public override string ToString() { return Name; }
         }
+        // Keep the proof on the value itself through tables, aliases and wrappers.
+        sealed class SplitAddress {
+            public string Text;
+            public override string ToString() { return Text; }
+        }
+        static string TextValue(object value) {
+            return value is SplitAddress?value.ToString():value as string;
+        }
+        static object JoinParts(object left,object right) {
+            string prefix=Str(left),text=prefix+Str(right);
+            if((prefix.Length==1 || left is SplitAddress) && WordLike.IsMatch(text))
+                return new SplitAddress {Text=text};
+            return text;
+        }
         static int Num(object o) { Check(o is int); return (int)o; }
         static bool Bool(object o) { Check(o is bool,"GUARD_UNKNOWN"); return (bool)o; }
         static string Str(object o) {
-            Check(o is string || o is int || o is bool || o is Kind);
+            Check(TextValue(o)!=null || o is int || o is bool || o is Kind);
             return Convert.ToString(o,CultureInfo.InvariantCulture);
         }
         static int ParseNumber(string s) {
@@ -582,20 +596,26 @@ internal static partial class PulsarProbe {
             if(!raw.Substring(0,p).Contains("$")) return s;
             Check(!raw.StartsWith("$$"));
             var b=new StringBuilder();
+            bool split=false;
             for(int i=0;i<s.Length;i++) {
                 if((s[i]=='{' || s[i]=='}') && i+1<s.Length && s[i+1]==s[i]) { b.Append(s[i++]); continue; }
                 if(s[i]!='{') { b.Append(s[i]); continue; }
                 int end=s.IndexOf('}',i+1); Check(end>i+1);
                 var part=s.Substring(i+1,end-i-1).Split(':');
                 var val=Eval(Lex(part[0],0),st,env,depth+1);
-                if(part.Length==1) b.Append(Str(val));
+                if(part.Length==1) {
+                    if(b.Length==1 || b.Length==0 && (Str(val).Length==1 || val is SplitAddress)) split=true;
+                    b.Append(Str(val));
+                }
                 else {
                     Check(part.Length==2 && Regex.IsMatch(part[1],"^(0{1,12}|[Dd][0-9])$"));
                     b.Append(Num(val).ToString(part[1],CultureInfo.InvariantCulture));
                 }
                 i=end;
             }
-            return b.ToString();
+            string result=b.ToString();
+            if(split && WordLike.IsMatch(result)) return new SplitAddress {Text=result};
+            return result;
         }
 
         static readonly string[][] Operators={
@@ -613,9 +633,9 @@ internal static partial class PulsarProbe {
                     case "<": return Num(l)<Num(r);
                     case ">=": return Num(l)>=Num(r);
                     case "<=": return Num(l)<=Num(r);
-                    case "&": Check(vb); return Str(l)+Str(r);
-                    case "+": if(l is string || r is string) {
-                        Check(!vb || l is string && r is string); return Str(l)+Str(r);
+                    case "&": Check(vb); return JoinParts(l,r);
+                    case "+": if(TextValue(l)!=null || TextValue(r)!=null) {
+                        Check(!vb || TextValue(l)!=null && TextValue(r)!=null); return JoinParts(l,r);
                     }
                     return Num(l)+Num(r);
                     case "-": return Num(l)-Num(r);
@@ -626,6 +646,7 @@ internal static partial class PulsarProbe {
             }
         }
         static bool Equal(object l,object r) {
+            if(TextValue(l)!=null && TextValue(r)!=null) return TextValue(l)==TextValue(r);
             Check(l.GetType()==r.GetType(),"GUARD_UNKNOWN");
             return l is Kind?Str(l)==Str(r):l.Equals(r);
         }
@@ -856,9 +877,10 @@ internal static partial class PulsarProbe {
         static readonly Regex Noise=Rx(@"(?:^|\.)(?:\w*(?:logger|logging|console|messagebox|exception|debug|trace|dialog|textbox|label|file|streamreader|streamwriter|database|sql|error|screen|display|window|form|toast|statusbar)\w*|log|db|ui|view|writer|reader|path|directory|eventlog|audit)(?:\.|$)|(?:^|\.)(?:log\w*|show\w*|print\w*|writeline|warn\w*|info|reporterror|raiseerror|execute\w*query|writ[e]alltext|append\w*text)$");
         static readonly Regex Transport=Rx(@"^(?:Send(?:Async|Command|Text|Line|Data)?|Transact|Transmit|Exchange|Query|Request|ExecuteCommand|Command|SendReceive)$");
         static readonly Regex CommandHead=Rx(@"^(?:RD[SE]?|WR[SE]?|STS?|RSS?)\b");
-        static readonly Regex CommandAddress=new Regex(@"^((?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z)[0-9]+)(?:\.([USDLH]))?$");
+        static readonly Regex CommandAddress=new Regex(@"^((?:DM|EM|FM|ZF|R|MR|LR|CR|T|C|Z)[0-9]+|[WB][0-9A-F]+)(?:\.([USDLH]))?$");
         sealed class Hit {
             public string Address,Mode,Trace;
+            public bool Positioned;
         }
         static Hit Command(string text) {
             var a=text.TrimEnd('\r','\n').Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries);
@@ -868,7 +890,8 @@ internal static partial class PulsarProbe {
             Check(m.Success,"COMMAND_ADDRESS");
             string address=m.Groups[1].Value;
             bool force=a[0].StartsWith("ST") || a[0].StartsWith("RS"), write=a[0].StartsWith("WR");
-            if(force) Check(!m.Groups[2].Success && Regex.IsMatch(address,a[0].Length==2?@"^(R|B|MR|LR|CR|T|C)\d":@"^(R|B|MR|LR|CR)\d"),"COMMAND_ADDRESS");
+            if(force) Check(!m.Groups[2].Success && (address.StartsWith("B") ||
+                Regex.IsMatch(address,a[0].Length==2?@"^(R|MR|LR|CR|T|C)\d":@"^(R|MR|LR|CR)\d")),"COMMAND_ADDRESS");
             int count=1,start=2;
             if(a[0].Length==3) {
                 Check(a.Length>=3 && DecimalDigits.IsMatch(a[2]),"COMMAND_COUNT");
@@ -876,7 +899,7 @@ internal static partial class PulsarProbe {
             }
             Check(a.Length-start==(write?count:0),"COMMAND_FORMAT");
             if(write) Check(a.Skip(start).All(v=>Regex.IsMatch(v,m.Groups[2].Value=="H"?"^[0-9A-F]{1,4}$":@"^[+-]?[0-9]+$")),"COMMAND_FORMAT");
-            return new Hit {Address=address,Mode=write || force?"write":"read",Trace=" command="+a[0]+" count="+count};
+            return new Hit {Address=address,Mode=write || force?"write":"read",Positioned=true,Trace=" command="+a[0]+" count="+count};
         }
         bool Known(CallSite c) { return !c.Shadow && VbAny.IsMatch(c.Raw+"("); }
         bool Relevant(CallSite c) {
@@ -908,7 +931,7 @@ internal static partial class PulsarProbe {
                 count=ParseNumber(fields[2]);
             }
             if(fields.Length!=(fields[0]=="WRS"?3:2) || count<1) return null;
-            return new Hit {Address=CommandAddress.Match(fields[1]).Groups[1].Value,Mode="write",
+            return new Hit {Address=CommandAddress.Match(fields[1]).Groups[1].Value,Mode="write",Positioned=true,
                 Trace=" command="+fields[0]+" count="+count+" dynamic-data"};
         }
         Hit Resolve(CallSite c,Env env) {
@@ -919,7 +942,7 @@ internal static partial class PulsarProbe {
                 var a=c.Args[i];
                 try {
                     values[i]=Eval(a,c.Site,env);
-                    var literal=values[i] as string;
+                    var literal=TextValue(values[i]);
                     if(literal!=null && (Device.IsMatch(literal) || CommandHead.IsMatch(literal))) break;
                     if(i>0 && values[i-1] is Kind && (values[i] is int || literal!=null)) break;
                 } catch(Unproven ex) {
@@ -930,11 +953,11 @@ internal static partial class PulsarProbe {
                 }
             }
             for(int i=0;i<values.Length;i++) {
-                var text=values[i] as string;
+                var text=TextValue(values[i]);
                 if(text!=null && CommandHead.IsMatch(text)) return Command(text);
                 if(text!=null && Device.IsMatch(text)) {
-                    Check(!TextApi.IsMatch(c.Name) || !known,"DEVICE_UNKNOWN");
-                    return new Hit {Address=text,Mode=i==0?mode:"registered",Trace=""};
+                    Check(!TextApi.IsMatch(c.Name) || !known || WordLike.IsMatch(text),"DEVICE_UNKNOWN");
+                    return new Hit {Address=text,Mode=i==0?mode:"registered",Trace="",Positioned=values[i] is SplitAddress};
                 }
                 if(text!=null && Transport.IsMatch(c.Name)) {
                     var unsupported=Regex.Match(text,@"^[A-Za-z]+ +("+DevicePattern+@")(?: |$)");
@@ -945,9 +968,9 @@ internal static partial class PulsarProbe {
                 if(kind==null) continue;
                 Check(values.OfType<Kind>().Count()<=1,"AMBIGUOUS_DEVICE");
                 int ix=i+1;
-                if(i==1 && values[0]!=null && DecimalDigits.IsMatch(Str(values[0]))) ix=0;
-                Check(ix<values.Length && values[ix]!=null && DecimalDigits.IsMatch(Str(values[ix])),reason??"NON_CONSTANT_BASE");
-                return new Hit {Address=kind.Name+Str(values[ix]),Mode=i<=1?mode:"registered",Trace=" split-args"};
+                if(i==1 && values[0]!=null && DeviceNumber(kind.Name,Str(values[0]))) ix=0;
+                Check(ix<values.Length && values[ix]!=null && DeviceNumber(kind.Name,Str(values[ix])),reason??"NON_CONSTANT_BASE");
+                return new Hit {Address=kind.Name+Str(values[ix]),Mode=i<=1?mode:"registered",Trace=" split-args",Positioned=true};
             }
             if(known || Relevant(c) && reason!=null || values.Any(v=>v is Kind))
                 throw new Unproven(reason??"NON_CONSTANT_BASE");
@@ -1019,8 +1042,10 @@ internal static partial class PulsarProbe {
                 defs.Any(d=>d.Site.Owner==st.Owner && d.Site.Code.Pos("readonly")>=0 && d.Expr.Pos("{")<0) ||
                 fn!=null && fn.Callers.Any(k=>k.Site.Scope.Length>0 || k.Extra.Length>0 || k.Args.Any(a=>a.Text.Contains("$\""))) ||
                 !qualified && c.Args.Count==1 && fn!=null && fn.Args.Any(p=>c.Args.Any(a=>a.Pos(p)>=0)))) return false;
-            if(!qualified && c.Args.Any(a=>a.Count==1 && KnownKind.IsMatch(a.Text.Trim('"')))) return false;
-            if(c.Args.Any(a=>a.Count==1 && defs.Any(d=>d.Name==a.At(0) && d.Expr.Any(t=>t.S=="&" || t.Raw.StartsWith("$\""))))) return false;
+            if(!qualified && (TextApi.IsMatch(c.Name) || c.Args.Any(a=>a.Count==1 && KnownKind.IsMatch(a.Text.Trim('"'))))) return false;
+            if(c.Args.Any(a=>a.Count==1 && defs.Any(d=>d.Name==a.At(0) && d.Expr.Any(t=>t.S=="&" ||
+                t.Raw.StartsWith("$\"") || !qualified && c.Args.Count>=2 && t.S=="#literal" &&
+                HexArea(t.Raw.Trim('"').ToUpperInvariant()))))) return false;
             string mode=!Known(c)?"registered":c.Name.StartsWith("read")?"read":"write";
             int first=side.Uses.Count;
             bool recognized=legacy.Resolve(st.Original,c.Line,c.Args.Select(a=>a.Text).ToList(),mode,c.Raw,side,qualified);
@@ -1075,7 +1100,7 @@ internal static partial class PulsarProbe {
             } catch(Unproven ex) { hits.Clear(); failures.Clear(); failures.Add(ex.Message); }
               catch(OverflowException) { hits.Clear(); failures.Clear(); failures.Add("OVERFLOW"); }
             if(!relevant && hits.Count==0 && !c.Args.Any(a=>a.Any(t=>t.S=="#literal" && Device.IsMatch(t.Raw.Trim('"'))))) return false;
-            foreach(var h in hits) side.Add(h.Address,h.Mode,c.Site.File,c.Line,c.Raw+h.Trace);
+            foreach(var h in hits) side.Add(h.Address,h.Mode,c.Site.File,c.Line,c.Raw+h.Trace,h.Positioned);
             if(hits.Count>0 && failures.Count>0) side.Partial++;
             for(int j=0;j<failures.Count;j++) side.UnknownCall(failures[j],c.Site.File,c.Line,"","",j==0);
             return hits.Count+failures.Count>0;

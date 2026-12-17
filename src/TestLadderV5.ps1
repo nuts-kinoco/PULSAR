@@ -105,7 +105,7 @@ try {
         [void](New-Item -ItemType Directory -Path $d)
         $owned.Add($d)
     }
-    Assert-Ladder ((& $exe --version) -ceq '0.5.1-probe') 'version'
+    Assert-Ladder ((& $exe --version) -ceq '0.5.2-probe') 'version'
     foreach($op in 'LD','LDB','AND','ANB','OR','ORB','LDP','LDF','ANP','ANF','ORP','ORF','LDPB','LDFB','ANPB','ANFB','ORPB','ORFB'){
         Add-Case "$op B00a" 'PLC_REF BA read bit'
     }
@@ -200,7 +200,7 @@ try {
     foreach($key in 'DM99','DM103','EM103','W101','B10','EM200'){Assert-Row "^APP_ONLY $key .*unparsed=0;"}
     Assert-List @($rows -cmatch '^MATCH ' | ForEach-Object {($_ -split ' ')[1]}) @('BA','DM201')
 
-    Invoke-LadderFixture @('MOV #3 DM100:Z1','FUTURE DM101','ODD WFF:Z3','MC EM20','DEVICE: EM30','CON EM40','LD=.Q EM50 #0','MOV "DM8" EM60') @(
+    Invoke-LadderFixture @('MOV #3 DM100:Z1','FUTURE DM101','ODD WFF:Z3 W0FF:Z3','MC EM20','DEVICE: EM30','CON EM40','LD=.Q EM50 #0','MOV "DM8" EM60') @(
         'bus.WriteWord("DM100",3);','bus.ReadWord("DM99");','bus.ReadWord("DM101");','bus.ReadWord("W00");','bus.ReadWord("EM100");','bus.ReadWord("EM20");')
     Assert-Row '^MATCH=0; LADDER_ONLY=1; APP_ONLY=1$'
     Assert-Row '^WRITE_BOTH=0 '
@@ -208,7 +208,9 @@ try {
     Assert-Row '^PLC: .*unparsed=7;'
     Assert-Row '^MENTION_CHECK=2; RANGE_CHECK=0$'
     Assert-Row '^NO_DIRECT=3$'
-    Assert-Row '^MENTION=8$'
+    Assert-Row '^MENTION=9$'
+    Assert-Row '^AMBIGUOUS_TEXT WFF mock.mnemonic:3 \[unknown ODD indexed=WFF:Z3\] side=PLC$'
+    Assert-Row '^MENTION WFF mock.mnemonic:3 \[unknown ODD indexed=W0FF:Z3 raw=W0FF\]$'
     foreach($key in 'DM100','DM99','W0'){Assert-Row "^NO_DIRECT $key "}
     Assert-Row '^MENTION_CHECK DM101 also=NO_DIRECT '
     foreach($key in 'EM20','EM30','EM40','EM50','EM60'){Assert-Row "^MENTION $key "}
@@ -262,7 +264,7 @@ try {
     Assert-Row '^MATCH=0; LADDER_ONLY=1; APP_ONLY=1$'
     Assert-Row '^MENTION_CHECK=0; RANGE_CHECK=0$'
     Assert-Row '^NO_DIRECT=3$'
-    Assert-Row '^NO_DIRECT DM100 app=write-only-here \| 直接の相手は読めた範囲で見つかりません。届く可能性のある行が 1 件あります$'
+    Assert-Row '^NO_DIRECT DM100 app=write-only-here \| write=1 read=0 直接の相手は読めた範囲で見つかりません。届く可能性のある行が 1 件あります$'
     Assert-Row '^NO_DIRECT DM5 app=read-only-here '
     Assert-Row '^NO_DIRECT DM65000 app=read-only-here '
     Assert-Row '^  PLC .*start=DM100 distance=0$'
@@ -276,14 +278,14 @@ try {
     Invoke-LadderFixture @('MOV #1 DM103:Z1','SMOV EM7 DM94','FMOV #1 DM97 CM40',
         'MOV DM100:Z1 DM95:Z2','MOV DM102:Z2 DM106:Z1','MOV DM104:Z1 DM105:Z2',
         'MOV #1 DM350:Z1','MOV #1 EM100:Z1','BMOV DM90 EM300 #10') @('bus.ReadWord("DM100");')
-    Assert-Row '^NO_DIRECT DM100 app=read-only-here .*行が 7 件あります$'
+    Assert-Row '^NO_DIRECT DM100 app=read-only-here \| write=7 read=3 .*行が 7 件あります$'
     Assert-Row '^MENTION_CHECK=0; RANGE_CHECK=0$'
     Assert-Row '^MATCH=0; LADDER_ONLY=5; APP_ONLY=0$'
     $near=foreach($row in ($rows -cmatch ' distance=')){
         if($row -cnotmatch '^  PLC mock\.mnemonic:(\d+) .* start=(\S+) distance=(\d+)(.*)$'){throw "bad distance $row"}
         "$($Matches[1]) $($Matches[2]) $($Matches[3])$($Matches[4])"
     }
-    Assert-List @($near) @('4 DM100 0','3 DM97 3','2 DM94 6','5 DM102 2 (先頭番地が対象より大きい)','1 DM103 3 (先頭番地が対象より大きい)')
+    Assert-List @($near) @('3 DM97 3','4 DM95 5','2 DM94 6','1 DM103 3 (先頭番地が対象より大きい)','6 DM105 5 (先頭番地が対象より大きい)')
 
     # Six application keys exercise each precedence boundary. DM15 is both read and written.
     Invoke-LadderFixture @('MOV #1 DM10','LD DM10','LD DM10.1','LD DM11','LD DM11.1','LD DM12.1',
@@ -333,22 +335,4 @@ try {
     if(Test-Path -LiteralPath $root){throw 'OWN_FIXTURE_REMAINS'}
     'OWN_FIXTURE_REMAINS=0'
 }
-if($IncludeV4){
-    # Adapt the legacy harness in memory only. See V5_LADDER_NOTES.md for the registered-address change.
-    $src=$PSScriptRoot
-    $code=[IO.File]::ReadAllText((Join-Path $src 'TestProbeV4.ps1')).Replace('$PSScriptRoot','$src').Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.1-probe')
-    $code=$code.Replace('^MATCH=3; LADDER_ONLY=8; APP_ONLY=1$','^MATCH=3; LADDER_ONLY=7; APP_ONLY=0$')
-    $baseChecks=@'
-Assert-Report '^TYPE_CHECK=1; BASE_CHECK=2$'
-    Assert-Report '^BASE_CHECK DM19431\.2 '
-'@
-    $code=$code.Replace("Assert-Report '^TYPE_CHECK=1; BASE_CHECK=1$'",$baseChecks)
-    $old="Assert-Report '^MATCH=0; LADDER_ONLY=3; APP_ONLY=0$'"
-    $new=@'
-Assert-Report '^MATCH=0; LADDER_ONLY=0; APP_ONLY=0$'
-    Assert-Report '^MENTION_CHECK=3; RANGE_CHECK=0$'
-    foreach($key in 'DM38000','DM38002','EM38003'){Assert-Report "^MENTION_CHECK $key "}
-'@
-    if(!$code.Contains($old)){throw 'V4_EXPECTATION_CHANGED'}
-    & ([scriptblock]::Create($code.Replace($old,$new)))
-}
+if($IncludeV4){& (Join-Path $PSScriptRoot 'InvokeV4Regression.ps1')}

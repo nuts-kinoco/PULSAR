@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static partial class PulsarProbe {
-    const string Version = "0.5.1-probe";
+    const string Version = "0.5.2-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -18,6 +18,11 @@ internal static partial class PulsarProbe {
     const string DevicePattern = @"(?:(?:DM|EM|FM|ZF|TM|CM|R|DR|MR|LR|CR|T|C|CTH|CTC|Z|D|M|X|Y)[0-9]+|[BW][0-9A-F]+)(?:\.[0-9]+)?";
     static Regex Rx(string x) { return new Regex(x, RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1)); }
     static readonly Regex Device = Rx("^" + DevicePattern + "$");
+    static readonly Regex WordLike = Rx(@"^[BW][A-F]+$");
+    static bool DeviceNumber(string kind,string value) {
+        return HexArea(kind)?HexDigits.IsMatch(value):DecimalDigits.IsMatch(value);
+    }
+    static readonly Regex HexDigits=Rx(@"^[0-9A-F]+$");
     static readonly Regex DeviceArgument = Rx("^\\s*\"(" + DevicePattern + ")\"\\s*(?=[,)])");
     static readonly Regex Constant = Rx(@"^(?:(?:K|#)?[+-]?\d+(?:\.\d+)?(?:E[+-]?\d+)?|[H$][0-9A-F]+)$");
     static readonly Regex Call = Rx(@"\b((?:Read|Write)(?:Device(?:Block|Random)?|Word(?:s)?|Bit(?:s)?|Int16|Int32|UInt16|UInt32|Bool(?:ean)?|String|Data|Register(?:s)?|Plc)(?:Async)?)\s*\(");
@@ -56,9 +61,11 @@ internal static partial class PulsarProbe {
         public void Notice(string status, string name, int line) {
             if (Notices.Count < 80) Notices.Add(status + " " + name + (line > 0 ? ":" + line : ""));
         }
-        public void Add(string address, string mode, string name, int line, string token) {
+        public void Add(string address, string mode, string name, int line, string token, bool positioned) {
             if(Uses.Count >= MaxFindings) { Limited = true; return; }
-            Uses.Add(new Use { Address=Canon(address), Mode=mode, RelativePath=name, Line=line, Token=token });
+            // Test the original spelling before Canon strips the zero from e.g. B0F.
+            Uses.Add(new Use { Address=Canon(address), Mode=mode, RelativePath=name, Line=line, Token=token,
+                Kind=!positioned && WordLike.IsMatch(address)?"AMBIGUOUS_TEXT":null });
         }
     }
     sealed class Result {
@@ -365,7 +372,9 @@ internal static partial class PulsarProbe {
             foreach(Match m in Mention.Matches(line)) {
                 if(s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
                 string index=m.Groups[2].Value;
-                Record(s,rel,n,token,m.Groups[1].Value,"unknown",null,"MENTION",indexed:index==""?null:m.Value);
+                string address=m.Groups[1].Value;
+                Record(s,rel,n,token,address,"unknown",null,WordLike.IsMatch(address)?"AMBIGUOUS_TEXT":"MENTION",
+                       indexed:index==""?null:m.Value);
                 if(index.StartsWith("Z")) Record(s,rel,n,token,index,"unknown",null,"MENTION");
                 recognized=true;
             }
@@ -512,7 +521,7 @@ internal static partial class PulsarProbe {
     static readonly Regex VbVar=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|ReadOnly|Shadows)\s+)*(?:Dim|Static)\s+([A-Z_]\w*)\b");
     static readonly Regex ParamName=Rx(@"\b([A-Z_]\w*)\s+As\s+[A-Z_]\w*");
     // The qualified source spelling does not prove that the library or PLC is present.
-    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM)$");
+    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM|B|W)$");
     static readonly Regex KnownKind=Rx(@"^(?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z|D|M|X|Y)$");
     static readonly Regex Enumish=Rx(@"(?:Device|DevType|Memory|Area|PLC|KV|Register)");
     static readonly Regex VbMember=Rx(@"^\s*([A-Z_]\w*)\s*(?:=\s*([A-Z_]\w*|\d+))?\s*$");
@@ -1187,7 +1196,7 @@ internal static partial class PulsarProbe {
         }
         static void ValidateRows(List<Evidence> rows,string kind) {
             foreach(var row in rows)
-                Require(kind==null?Device.IsMatch(row.Value):DecimalDigits.IsMatch(row.Value),"NON_CONSTANT_BASE");
+                Require(kind==null?Device.IsMatch(row.Value):DeviceNumber(kind,row.Value),"NON_CONSTANT_BASE");
         }
         public bool Resolve(Statement st,int n,List<string> args,string mode,string name,Side s,bool qualified) {
             string reason="DYNAMIC_OR_MULTILINE_APP_ARGUMENT",hint="";
@@ -1240,7 +1249,7 @@ internal static partial class PulsarProbe {
                     string addr=kind+row.Value;
                     string trace=(kind==null?" via-const":" split-args")+" raw="+addr+
                         (chain.Count==0?"":" @"+String.Join(">",chain))+" "+row.Trace.Trim();
-                    s.Add(addr,mode,st.File,n,name+trace.TrimEnd());
+                    s.Add(addr,mode,st.File,n,name+trace.TrimEnd(),kind!=null);
                 }
                 return true;
             } catch(Unknown ex) { reason=ex.Message; hint=ex.Hint; }
@@ -1310,10 +1319,21 @@ internal static partial class PulsarProbe {
     // Only five examples are needed, even if a large module has many indexed operands.
     sealed class PossibleLines {
         readonly long number;
-        readonly List<Use> nearest=new List<Use>(5);
-        public int Count;
-        public PossibleLines(long target) { number=target; }
+        readonly string wanted;
+        readonly List<List<Use>> nearest=new List<List<Use>>(5);
+        public int Count,WriteCount,ReadCount;
+        public PossibleLines(long target,List<Use> app) {
+            number=target;
+            if(app!=null && app.All(u=>u.Mode=="read")) wanted="write";
+            else if(app!=null && app.All(Writes)) wanted="read";
+        }
+        int Rank(Use u) {
+            if(wanted==null || u.Mode=="both" || u.Mode==wanted) return 0;
+            return u.Mode=="unknown"?2:1;
+        }
         int Compare(Use a,Use b) {
+            int rank=Rank(a)-Rank(b);
+            if(rank!=0) return rank;
             bool above=a.Start>number;
             if(above!=(b.Start>number)) return above?1:-1;
             int cmp=above?a.Start.CompareTo(b.Start):b.Start.CompareTo(a.Start);
@@ -1322,22 +1342,41 @@ internal static partial class PulsarProbe {
         }
         public void AddLine(Use[] operands,string key,bool valid) {
             Use best=null;
+            bool read=false,write=false;
             foreach(var u in operands) {
                 if(!u.Indexed && !Covers(u,key,number,valid)) continue;
+                read|=u.Mode=="read" || u.Mode=="both";
+                write|=Writes(u);
                 if(best==null || Compare(u,best)<0) best=u;
             }
             if(best==null) return;
             Count++;
-            if(nearest.Count==5 && Compare(best,nearest[4])>=0) return;
+            if(read) ReadCount++;
+            if(write) WriteCount++;
             int at=0;
-            while(at<nearest.Count && Compare(best,nearest[at])>=0) at++;
+            while(at<nearest.Count && Compare(best,nearest[at][0])>=0) at++;
+            // Input is in file/line order, so ties can only extend the preceding group.
+            if(at>0) {
+                var group=nearest[at-1];
+                var prev=group[0];
+                if(prev.Address==best.Address && prev.RelativePath==best.RelativePath && prev.Mode==best.Mode &&
+                   prev.Token.Split(' ')[0]==best.Token.Split(' ')[0]) {
+                    group.Add(best);
+                    return;
+                }
+            }
+            if(at==5) return;
             if(nearest.Count==5) nearest.RemoveAt(4);
-            nearest.Insert(at,best);
+            nearest.Insert(at,new List<Use>{best});
         }
         public void AppendTo(StringBuilder output) {
-            foreach(var u in nearest)
-                output.AppendLine("  PLC "+u.Anchor()+" start="+u.Address+" distance="+Math.Abs(number-u.Start)+
+            foreach(var group in nearest) {
+                var u=group[0];
+                string anchor=group.Count==1?u.Anchor():u.RelativePath+":"+String.Join(",",group.Select(x=>x.Line))+
+                    " ["+u.Mode+" "+u.Token.Split(' ')[0]+"]";
+                output.AppendLine("  PLC "+anchor+" start="+u.Address+" distance="+Math.Abs(number-u.Start)+
                                   (u.Start>number?" (先頭番地が対象より大きい)":""));
+            }
         }
     }
     static bool Covers(Use u,string key,long number,bool valid) {
@@ -1367,7 +1406,8 @@ internal static partial class PulsarProbe {
             var spans=r.Ladder.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start));
             ranges=spans.Where(u=>u.Definite).ToLookup(u=>u.Area);
             possible=r.Ladder.Uses.Where(u=>u.Indexed).Concat(spans.Where(u=>!u.Definite))
-                .GroupBy(u=>new { u.Area,u.RelativePath,u.Line }).ToLookup(g=>g.Key.Area,g=>g.ToArray());
+                .GroupBy(u=>new { u.Area,u.RelativePath,u.Line }).OrderBy(g=>g.Key.RelativePath,StringComparer.Ordinal)
+                .ThenBy(g=>g.Key.Line).ToLookup(g=>g.Key.Area,g=>g.ToArray());
         }
         void Evidence(string label,List<Use> uses) {
             if(uses.Count!=0) Details.AppendLine("  "+label+" "+Sample(uses));
@@ -1388,7 +1428,7 @@ internal static partial class PulsarProbe {
             string area; long number;
             bool valid=Location(key,out area,out number);
             var covering=new List<Use>();
-            var weak=new PossibleLines(number);
+            var weak=new PossibleLines(number,app);
             if(ap) {
                 foreach(var u in ranges[area]) if(Covers(u,key,number,valid)) covering.Add(u);
                 if(covering.Count>0) options.Add("RANGE_CHECK");
@@ -1414,7 +1454,8 @@ internal static partial class PulsarProbe {
                 case "NO_DIRECT":
                     if(app.All(u=>u.Mode=="read")) Details.Append(" app=read-only-here");
                     else if(app.All(Writes)) Details.Append(" app=write-only-here");
-                    Details.AppendLine(" | 直接の相手は読めた範囲で見つかりません。届く可能性のある行が "+weak.Count+" 件あります");
+                    Details.AppendLine(" | write="+weak.WriteCount+" read="+weak.ReadCount+
+                        " 直接の相手は読めた範囲で見つかりません。届く可能性のある行が "+weak.Count+" 件あります");
                     weak.AppendTo(Details);
                     break;
                 case "LADDER_ONLY":
@@ -1445,6 +1486,19 @@ internal static partial class PulsarProbe {
         var watch=Stopwatch.StartNew();
         if(String.IsNullOrWhiteSpace(ladder) && String.IsNullOrWhiteSpace(source)) throw new ArgumentException("SELECT_AT_LEAST_ONE_FOLDER");
         var r=new Result { Ladder=Inspect(ladder,true), App=Inspect(source,false) };
+        // Only actual ladder evidence can corroborate a bare word. Do not let
+        // two ambiguous spellings confirm one another or feed indexed candidates.
+        var ambiguous=new StringBuilder();
+        int ambiguousCount=0;
+        var ladderKeys=new HashSet<string>(r.Ladder.Uses.Where(u=>u.Kind!="AMBIGUOUS_TEXT").Select(u=>u.Address));
+        foreach(var side in new[]{r.Ladder,r.App}) {
+            foreach(var u in side.Uses.Where(u=>u.Kind=="AMBIGUOUS_TEXT")) {
+                if(side==r.App && ladderKeys.Contains(u.Address)) { u.Kind=null; continue; }
+                ambiguousCount++;
+                ambiguous.AppendLine("AMBIGUOUS_TEXT "+u.Address+" "+u.Anchor()+" side="+(side==r.App?"APP":"PLC"));
+            }
+            side.Uses.RemoveAll(u=>u.Kind=="AMBIGUOUS_TEXT");
+        }
         var a=Group(r.Ladder); var b=Group(r.App);
         var checks=new LadderChecks(r,a,b);
         var registered=new HashSet<string>(r.App.Uses.Where(u=>u.Mode=="registered").Select(u=>u.Address));
@@ -1476,6 +1530,7 @@ internal static partial class PulsarProbe {
         foreach(string kind in new[]{"PLC_REF","MENTION","RANGE","INDEX"})
             outp.AppendLine(kind+"="+r.Ladder.Uses.Count(u=>u.Kind==kind));
         Counts(outp,"PLC",r.Ladder); Counts(outp,"APP",r.App);
+        outp.AppendLine("AMBIGUOUS_TEXT="+ambiguousCount);
         outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
         outp.AppendLine("UNRESOLVED_PATHS="+r.App.UnresolvedPaths);
         outp.AppendLine("PARTIAL="+r.App.Partial);
@@ -1489,6 +1544,7 @@ internal static partial class PulsarProbe {
         outp.AppendLine().Append(checks.Details);
         foreach(var u in r.App.Uses) outp.AppendLine((u.Mode=="registered"?"REGISTERED ":"APP_REF ")+u.Address+" "+u.Anchor());
         foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
+        outp.Append(ambiguous);
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");

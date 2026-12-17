@@ -5,7 +5,7 @@ $OutputEncoding=[Console]::OutputEncoding
 $out=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\out')).FullName
 if((Get-Item -LiteralPath $out).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'OUT_LINK'}
 $exe=Join-Path $out 'PulsarProbeV5.exe'
-if((& $exe --version) -cne '0.5.1-probe'){throw 'version'}
+if((& $exe --version) -cne '0.5.2-probe'){throw 'version'}
 if($Regression){
     # Both binaries see the very same files, before Invoke-Fixture removes them.
     $sourceRoot=$PSScriptRoot
@@ -55,11 +55,7 @@ if($Regression){
         if((& git -C $sourceRoot hash-object --no-filters $baseSource) -ne $blob){throw 'V4 source mismatch'}
         & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 "/out:$baseExe" $baseSource
         if($LASTEXITCODE -or (& $baseExe --version) -cne '0.4.1-probe'){throw 'V4 build'}
-        $suite=[IO.File]::ReadAllText((Join-Path $sourceRoot 'TestProbeV4.ps1'))
-        $suite=$suite.Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.1-probe')
-        $hook='    foreach($path in $hashes.Keys){'
-        $suite=$suite.Replace($hook,'    Compare-Baseline $script:report $lad $app'+"`n"+$hook)
-        & ([scriptblock]::Create($suite.Replace('$PSScriptRoot','$sourceRoot')))
+        & (Join-Path $sourceRoot 'InvokeV4Regression.ps1') -CompareV4
         if($comparison.Fixtures -ne 182 -or !$comparison.References -or $comparison.Missing){throw 'incomplete V4 comparison'}
         "V4_COMPARE fixtures=$($comparison.Fixtures) APP_REF=$($comparison.References) missing=$($comparison.Missing)"
     }finally{
