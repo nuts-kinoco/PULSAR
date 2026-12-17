@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static class PulsarProbe {
-    const string Version = "0.4.0-probe";
+    const string Version = "0.4.1-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -38,12 +38,16 @@ internal static class PulsarProbe {
         public int Candidates, Parsed, Unsupported, Unresolved, Unknown, Skipped, IgnoredDirs, Dirs;
         public long Bytes;
         public bool Limited;
+        public int UnresolvedPaths,Partial;
+        public readonly List<string> EmptyBranches=new List<string>();
         public readonly Dictionary<string,int> Reasons=new Dictionary<string,int>();
-        public void UnknownCall(string reason,string file,int line,string mode,string hint) {
-            Unresolved++;
+        public void UnknownCall(string reason,string file,int line,string mode,string hint,bool firstPath=true) {
+            // ParseApp visits each invocation position once, even on a shared line.
+            if(firstPath) Unresolved++;
+            UnresolvedPaths++;
             if(!Reasons.ContainsKey(reason)) Reasons[reason]=0;
             Reasons[reason]++;
-            Notice("UNRESOLVED_"+reason,file,line);
+            if(firstPath) Notice("UNRESOLVED_"+reason,file,line);
             if(hint.Length!=0 || mode=="registered") Notice("CALL_DETAIL",file+":"+line+" "+mode+hint,0);
         }
         public void Notice(string status, string name, int line) {
@@ -514,14 +518,15 @@ internal static class PulsarProbe {
         static readonly Regex GroupedFields=Rx(@"^\s*(?:(?:Public|Private|Friend|Dim|ReadOnly)\s+)+("+Id+@"(?:\s+As\s+"+PathId+@")?(?:\s*,\s*"+Id+@"(?:\s+As\s+"+PathId+@")?)+)\s*$");
         static readonly Regex Local=Rx(@"^\s*(?:Dim|Const)\s+("+Id+@")\s*(?:As\b[^=]*)?(?:=\s*([\s\S]+))?$");
         static readonly Regex Assignment=Rx(@"(?:^|:|\bThen\s+|\bElse\s+)\s*(?:Let\s+)?("+PathId+@")\s*([+\-*/\\&^]?=)\s*");
-        static readonly Regex ArrayWrite=Rx(@"(?:^|:|\bThen\s+|\bElse\s+)\s*(?:ReDim\s+(?:Preserve\s+)?|Erase\s+)("+PathId+@")|(?:^|:|\bThen\s+|\bElse\s+)\s*("+PathId+@")\s*\([^)]*\)(?:\."+Id+@")?\s*(?:[+\-*/&]?=)");
+        static readonly Regex ArrayWrite=Rx(@"(?:^|:|\bThen\s+|\bElse\s+)\s*(?:ReDim\s+(?:Preserve\s+)?|Erase\s+)("+PathId+@")|(?:^|:|\bThen\s+|\bElse\s+)\s*("+PathId+@")\s*\([^)]*\)(?:\s*\.\s*("+Id+@"))?\s*(?:[+\-*/\\&^]?=)");
+        static readonly Regex ArrayArgument=Rx(@"^("+PathId+@")\s*\([^)]*\)(?:\s*\.\s*("+Id+@"))?$");
         static readonly Regex Formal=Rx(@"^(?:ByVal\s+)?("+Id+@")(?:\s+As\s+("+PathId+@"))?$");
         static readonly Regex TypeName=Rx(@"\bAs\s+(?:New\s+)?("+PathId+@")\b");
         static string DeclaredType(string decl) {
             return TypeName.Match(decl.Split('=')[0]).Groups[1].Value;
         }
         static readonly Regex SimpleCopy=Rx(@"^\s*(?:Me\.)?("+Id+@")\s*=\s*("+Id+@")\s*$");
-        static readonly Regex LoopStart=Rx(@"^\s*For\s+("+Id+@")(?:\s+As\s+Integer)?\s*=\s*([\s\S]+?)\s+To\s+([\s\S]+?)\s*$");
+        static readonly Regex LoopStart=Rx(@"^\s*For\s+("+Id+@")(?:\s+As\s+Integer)?\s*=\s*([\s\S]+?)\s+To\s+([\s\S]+?)(?:\s+Step\s+([\s\S]+?))?\s*$");
         static readonly Regex IfStart=Rx(@"^\s*(If|ElseIf)\s+([\s\S]*?)\s+Then\s*$");
         static readonly Regex TableRef=Rx(@"^("+PathId+@")\s*\(\s*("+Id+@")\s*\)\.("+Id+@")$");
         static readonly Regex Initializer=Rx(@"^New\s+("+PathId+@")\s*\(\s*\)\s*\{([\s\S]*)\}\s*$");
@@ -557,11 +562,17 @@ internal static class PulsarProbe {
             public string Test;
             public bool Negative;
         }
+        sealed class Block {
+            public string Kind;
+            public Statement Start,End;
+            public readonly List<Guard> Tests=new List<Guard>();
+        }
         sealed class Context {
             public Routine Function;
             public Statement[] Loops;
             public Guard[] Guards;
-            public bool UnsafeGuard;
+            public Block[] Scope;
+            public bool UnsafeGuard,OuterGuard;
         }
         readonly Dictionary<Statement,Context> contexts=new Dictionary<Statement,Context>();
         readonly List<Routine> routines=new List<Routine>();
@@ -569,7 +580,15 @@ internal static class PulsarProbe {
         readonly Dictionary<string,List<Write>> writes=new Dictionary<string,List<Write>>(CI);
         readonly List<VbAtom> fields=new List<VbAtom>();
         readonly HashSet<string> structures=new HashSet<string>(CI);
-        readonly HashSet<string> byRef=new HashSet<string>(CI);
+        readonly Dictionary<string,HashSet<int>> byRef=new Dictionary<string,HashSet<int>>(CI);
+        readonly Dictionary<string,HashSet<string>> changedFields=new Dictionary<string,HashSet<string>>(CI);
+        void ChangeArray(Statement st,string path,string member) {
+            string key=Last(path);
+            if(member.Length==0) { Record(writes,key,new Write { Site=st }); return; }
+            HashSet<string> changed;
+            if(!changedFields.TryGetValue(key,out changed)) changedFields[key]=changed=new HashSet<string>(CI);
+            changed.Add(member);
+        }
         readonly HashSet<string> textComparison=new HashSet<string>(CI);
         static void Record(Dictionary<string,List<Write>> map,string key,Write w) {
             List<Write> list;
@@ -579,26 +598,68 @@ internal static class PulsarProbe {
         static Write ValueAt(Statement st,Group value) {
             return new Write { Site=st,Value=value.Value.Trim(),Offset=value.Index };
         }
+        static readonly Regex OpenBlock=Rx(@"^(While|Do|Select|Try)\b");
+        static readonly Regex CloseBlock=Rx(@"^(?:End\s+(If|While|Select|Try)|Loop\b|Next\b)\b");
+        static readonly Regex InlineControl=Rx(@"^(?:If|ElseIf|Else|GoTo|Exit|Continue)\b");
+        // An Else branch gets a new identity. Earlier snapshots must keep their
+        // own predicates, including when checking whether a local dominates a use.
+        static bool TrackBlock(Statement st,string code,List<Block> blocks) {
+            var close=CloseBlock.Match(code);
+            if(close.Success) {
+                string kind=close.Groups[1].Success?close.Groups[1].Value:
+                    code.StartsWith("Loop",StringComparison.OrdinalIgnoreCase)?"Do":"For";
+                if(blocks.Count==0 || !Eq(blocks.Last().Kind,kind)) return false;
+                blocks.Last().End=st;
+                blocks.RemoveAt(blocks.Count-1);
+                return true;
+            }
+            if(Regex.IsMatch(code,@"^For\b",RegexOptions.IgnoreCase)) {
+                blocks.Add(new Block { Kind="FOR",Start=st });
+                return true;
+            }
+            var open=OpenBlock.Match(code);
+            if(open.Success) {
+                blocks.Add(new Block { Kind=open.Groups[1].Value.ToUpperInvariant() });
+                return true;
+            }
+            var test=IfStart.Match(st.Text);
+            if(test.Success || Eq(code.Trim(),"Else")) {
+                var branch=new Block { Kind="IF" };
+                if(!Eq(test.Groups[1].Value,"If")) {
+                    if(blocks.Count==0 || blocks.Last().Kind!="IF") return false;
+                    foreach(var g in blocks.Last().Tests) branch.Tests.Add(new Guard { Test=g.Test,Negative=true });
+                    blocks.RemoveAt(blocks.Count-1);
+                }
+                if(test.Success) branch.Tests.Add(new Guard { Test=test.Groups[2].Value.Trim() });
+                blocks.Add(branch);
+                return true;
+            }
+            if(Regex.IsMatch(code,@"^(?:Case|Catch|Finally)\b",RegexOptions.IgnoreCase) && blocks.Count>0)
+                blocks[blocks.Count-1]=new Block { Kind=blocks.Last().Kind };
+            return !InlineControl.IsMatch(code);
+        }
         void Index(VbInput file) {
             Routine fn=null;
-            var loops=new List<Statement>();
-            var branches=new List<List<Guard>>();
-            bool unsafeGuard=false;
+            var blocks=new List<Block>();
             foreach(var st in file.Body) {
                 string code=st.Code.TrimStart();
                 if(Regex.IsMatch(code,@"^Option\s+Compare\s+Text\b",RegexOptions.IgnoreCase)) textComparison.Add(file.Relative);
                 var container=VbContainer.Match(code);
                 if(container.Success && Eq(container.Groups[1].Value,"Structure")) structures.Add(st.Owner);
-                if(VbMethodEnd.IsMatch(code)) { fn=null; loops.Clear(); branches.Clear(); unsafeGuard=false; continue; }
+                if(VbMethodEnd.IsMatch(code)) { fn=null; blocks.Clear(); continue; }
                 var header=VbMethod.Match(code);
                 if(header.Success) {
                     fn=new Routine { Start=st,Name=header.Groups[2].Value,Open=!Regex.IsMatch(code,@"\bPrivate\b",RegexOptions.IgnoreCase) };
-                    routines.Add(fn); loops.Clear(); branches.Clear(); unsafeGuard=false;
-                    if(Regex.IsMatch(code,@"\bByRef\b",RegexOptions.IgnoreCase)) byRef.Add(fn.Name);
+                    routines.Add(fn); blocks.Clear();
                     int open=st.Code.IndexOf('('),end;
                     var args=open<0?new List<string>():Arguments(st,open+1,out end);
                     if(args==null) fn.Unsafe=true;
-                    else foreach(var arg in args) {
+                    else for(int i=0;i<args.Count;i++) {
+                        var arg=args[i];
+                        if(Regex.IsMatch(arg,@"\bByRef\b",RegexOptions.IgnoreCase)) {
+                            if(!byRef.ContainsKey(fn.Name)) byRef[fn.Name]=new HashSet<int>();
+                            byRef[fn.Name].Add(i);
+                        }
                         var p=Formal.Match(arg);
                         if(!p.Success || fn.Params.Contains(p.Groups[1].Value,CI)) fn.Unsafe=true;
                         else {
@@ -609,30 +670,22 @@ internal static class PulsarProbe {
                     }
                     continue;
                 }
+                bool unsafeGuard=false;
                 if(fn!=null) {
                     fn.Body.Add(st);
-                    var test=IfStart.Match(st.Text);
-                    if(test.Success && Eq(test.Groups[1].Value,"If")) branches.Add(new List<Guard>());
-                    if(test.Success || Regex.IsMatch(code,@"^Else\b",RegexOptions.IgnoreCase)) {
-                        if(branches.Count==0) unsafeGuard=true;
-                        else {
-                            var current=branches.Last();
-                            if(current.Count>0) current[current.Count-1]=new Guard { Test=current.Last().Test,Negative=true };
-                            if(test.Success) current.Add(new Guard { Test=test.Groups[2].Value.Trim() });
-                            else if(!Eq(code.Trim(),"Else")) unsafeGuard=true;
-                        }
-                    } else if(Regex.IsMatch(code,@"^End\s+If\b",RegexOptions.IgnoreCase)) {
-                        if(branches.Count>0) branches.RemoveAt(branches.Count-1);
-                    } else if(Regex.IsMatch(code,@"^(?:If|ElseIf|Select|Case|While|Do|GoTo|Exit\s+For|Continue\s+For)\b",RegexOptions.IgnoreCase)) unsafeGuard=true;
-                    if(Regex.IsMatch(code,@"^Next\b",RegexOptions.IgnoreCase) && loops.Count>0) loops.RemoveAt(loops.Count-1);
-                    if(Regex.IsMatch(code,@"^For\b",RegexOptions.IgnoreCase)) {
-                        loops.Add(st);
+                    unsafeGuard=!TrackBlock(st,code,blocks);
+                    if(blocks.Count>0 && blocks.Last().Start==st) {
                         var counter=LoopStart.Match(st.Text);
                         if(counter.Success && fn.Params.Contains(counter.Groups[1].Value,CI))
                             Record(fn.Writes,counter.Groups[1].Value,new Write { Site=st });
                     }
                 }
-                contexts[st]=new Context { Function=fn,Loops=loops.ToArray(),Guards=branches.SelectMany(g=>g).ToArray(),UnsafeGuard=unsafeGuard };
+                int boundary=blocks.FindLastIndex(x=>x.Kind=="FOR");
+                var inner=blocks.Skip(boundary+1);
+                contexts[st]=new Context { Function=fn,Loops=blocks.Where(x=>x.Kind=="FOR").Select(x=>x.Start).ToArray(),Scope=blocks.ToArray(),
+                    Guards=inner.SelectMany(g=>g.Tests).ToArray(),
+                    OuterGuard=boundary>0 && blocks.Take(boundary).Any(x=>x.Kind!="TRY"),
+                    UnsafeGuard=unsafeGuard || inner.Any(x=>x.Kind!="IF" && x.Kind!="TRY") };
                 if(fn==null && structures.Contains(st.Owner)) {
                     var group=GroupedFields.Match(st.Text);
                     if(group.Success) {
@@ -672,7 +725,7 @@ internal static class PulsarProbe {
                     if(fn!=null && !target.Contains(".")) Record(fn.Writes,target,w);
                 }
                 foreach(Match change in ArrayWrite.Matches(st.Code))
-                    Record(writes,Last(change.Groups[1].Value+change.Groups[2].Value),new Write { Site=st });
+                    ChangeArray(st,change.Groups[1].Value+change.Groups[2].Value,change.Groups[3].Value);
             }
         }
         string ReceiverOwner(Statement st,string receiver) {
@@ -687,18 +740,31 @@ internal static class PulsarProbe {
         void IndexCalls(VbInput file) {
             foreach(var st in file.Body) foreach(Match m in Invocation.Matches(st.Code)) {
                 string name=m.Groups[1].Value;
-                if(!callers.ContainsKey(name) || Declaration(st,m,true)) continue;
+                if(Declaration(st,m,true) || Control.IsMatch(name)) continue;
+                bool declared=callers.ContainsKey(name);
                 int end;
                 var args=Arguments(st,m.Index+m.Length,out end);
                 Context context;
-                if(byRef.Contains(name) && args!=null && contexts.TryGetValue(st,out context)) {
-                    // A ByRef overload can invalidate a single-write proof even after the use.
-                    foreach(string arg in args.Where(a=>VbRef.IsMatch(a))) {
+                if(args!=null && contexts.TryGetValue(st,out context)) {
+                    HashSet<int> positions;
+                    byRef.TryGetValue(name,out positions);
+                    bool device=VbAny.IsMatch(name+"(") || args.Any(DeviceArg);
+                    for(int i=0;i<args.Count;i++) {
+                        string arg=NamedArgument.Replace(args[i],"");
+                        bool writable=positions!=null && (positions.Contains(i) || arg!=args[i]);
+                        // A plain array member passed to an unknown helper may escape
+                        // ByRef. The proven address input of a device API is a use.
+                        if(writable || !declared && (!device || i>=2)) {
+                            var member=ArrayArgument.Match(arg);
+                            if(member.Success) ChangeArray(st,member.Groups[1].Value,member.Groups[2].Value);
+                        }
+                        if(!writable || !VbRef.IsMatch(arg)) continue;
                         var change=new Write { Site=st };
                         Record(writes,Last(arg),change);
                         if(context.Function!=null && !arg.Contains(".")) Record(context.Function.Writes,arg,change);
                     }
                 }
+                if(!declared) continue;
                 string prefix=st.Code.Substring(0,m.Index).TrimEnd();
                 var receiver=Regex.Match(prefix,@"(\w+)\s*\.$");
                 var def=routines.First(r=>Eq(r.Name,name));
@@ -753,13 +819,13 @@ internal static class PulsarProbe {
             }
             return include;
         }
-        static readonly Regex EarlyExit=Rx(@"\b(?:Exit\s+(?:For|Sub|Function)|Continue\s+For|GoTo|Return|Throw)\b");
+        static readonly Regex EarlyExit=Rx(@"\b(?:Exit\s+(?:For|Sub|Function|While|Do|Select|Try)|Continue\s+(?:For|While|Do)|GoTo|Return|Throw)\b");
         static Match FullLoop(Context ctx) {
             Require(ctx.Loops.Length==1,"RANGE_UNKNOWN");
             var loop=LoopStart.Match(ctx.Loops[0].Text);
             Require(loop.Success && !ctx.Function.Writes.ContainsKey(loop.Groups[1].Value),"RANGE_UNKNOWN");
             int first=ctx.Function.Body.IndexOf(ctx.Loops[0]);
-            var end=ctx.Function.Body.Skip(first+1).FirstOrDefault(x=>Regex.IsMatch(x.Code,@"^\s*Next\b",RegexOptions.IgnoreCase));
+            var end=ctx.Scope.First(x=>x.Kind=="FOR").End;
             Require(end!=null && (Eq(end.Code.Trim(),"Next") || Eq(Regex.Replace(end.Code,@"\s+",""),"Next"+loop.Groups[1].Value)),"RANGE_UNKNOWN");
             Require(!ctx.UnsafeGuard && !ctx.Function.Body.Skip(first+1).TakeWhile(x=>x!=end).Any(x=>EarlyExit.IsMatch(x.Code)),"GUARD_UNKNOWN");
             return loop;
@@ -774,7 +840,17 @@ internal static class PulsarProbe {
             Require(ctx.Guards.Length==0 || !textComparison.Contains(st.File),"GUARD_UNKNOWN");
             string table=reference.Groups[1].Value;
             Require(Eq(loop.Groups[1].Value,reference.Groups[2].Value) && loop.Groups[2].Value=="0" &&
+                (!loop.Groups[4].Success || loop.Groups[4].Value=="1") &&
                 Eq(Regex.Replace(loop.Groups[3].Value,@"\s+",""),table+".Length-1"),"RANGE_UNKNOWN");
+            HashSet<string> changed;
+            if(changedFields.TryGetValue(Last(table),out changed)) {
+                Require(!changed.Contains(reference.Groups[3].Value),"TABLE_REASSIGNED");
+                foreach(var g in ctx.Guards) {
+                    var pred=Predicate.Match(Unwrap(g.Test));
+                    var lhs=TableRef.Match(pred.Groups[1].Value.Trim());
+                    Require(!changed.Contains(lhs.Groups[3].Value),"TABLE_REASSIGNED");
+                }
+            }
             List<Write> all;
             Require(writes.TryGetValue(Last(table),out all),"TABLE_UNKNOWN");
             Require(all.Count==1,"TABLE_REASSIGNED");
@@ -803,7 +879,7 @@ internal static class PulsarProbe {
                 string value=Cell(map,args,reference.Groups[3].Value).Trim('"');
                 Require(DecimalDigits.IsMatch(value),"TABLE_DYNAMIC");
                 if(MatchesRow(ctx,reference,map,args)) {
-                    result.Add(new Evidence { Value=value,Trace=" table-enumerated table="+w.Site.File+":"+at });
+                    result.Add(new Evidence { Value=value,Trace=" table-enumerated table="+w.Site.File+":"+at+(ctx.OuterGuard?" outer-guard":"") });
                     Require(result.Count<=256,"EXPANSION_LIMIT");
                 }
                 pos=end;
@@ -811,7 +887,6 @@ internal static class PulsarProbe {
                 if(pos==limit) break;
                 Require(w.Site.Text[pos++]==',',"TABLE_DYNAMIC");
             }
-            Require(result.Count>0,"NO_MATCHING_ROW");
             return result;
         }
         sealed class Binding {
@@ -880,6 +955,7 @@ internal static class PulsarProbe {
             }
             if(cast.Success) return Digits(Integer(Eval(cast.Groups[1].Value,st,b,depth+1)));
             if(expr.StartsWith("-")) return Digits(checked(-Integer(Eval(expr.Substring(1),st,b,depth+1,true))));
+            if(expr.StartsWith("+")) return Digits(Integer(Eval(expr.Substring(1),st,b,depth+1,true)));
             Require(VbRef.IsMatch(expr),"NON_CONSTANT_BASE");
             Context ctx;
             if(contexts.TryGetValue(st,out ctx) && ctx.Function!=null) {
@@ -908,7 +984,7 @@ internal static class PulsarProbe {
                     Require(fn.Writes.TryGetValue(expr,out all),"NON_CONSTANT_BASE");
                     Require(all.Count==1 && all[0].Value!=null,"MULTI_ASSIGN");
                     var w=all[0]; var place=contexts[w.Site];
-                    Require(w.Site.Line<st.Line && place.Guards.Length==0 && !place.UnsafeGuard &&
+                    Require(w.Site.Line<st.Line && place.Scope.SequenceEqual(ctx.Scope.Take(place.Scope.Length)) &&
                         (place.Loops.Length==0 || place.Loops.SequenceEqual(ctx.Loops)),"NON_CONSTANT_BASE");
                     b.Trace.Add("local="+w.Site.Anchor());
                     return Eval(w.Value,w.Site,b,depth+1,numeric);
@@ -944,13 +1020,15 @@ internal static class PulsarProbe {
                 var loop=FullLoop(ctx);
                 int lo=Integer(Eval(loop.Groups[2].Value,ctx.Loops[0],b,0,true));
                 int hi=Integer(Eval(loop.Groups[3].Value,ctx.Loops[0],b,0,true));
-                Require(hi>=lo,"RANGE_UNKNOWN");
-                Require((long)hi-lo<256,"EXPANSION_LIMIT");
+                int step=loop.Groups[4].Success?Integer(Eval(loop.Groups[4].Value,ctx.Loops[0],b,0,true)):1;
+                long distance=(long)hi-lo;
+                Require(step!=0 && (step>0?distance>=0:distance<=0),"RANGE_UNKNOWN");
+                Require(distance/step<256,"EXPANSION_LIMIT");
                 Require(ctx.Guards.Length==0,"GUARD_UNKNOWN");
-                for(long i=lo;i<=hi;i++) {
+                for(long i=lo;step>0?i<=hi:i>=hi;i+=step) {
                     b.Index=loop.Groups[1].Value; b.Iteration=(int)i; b.Trace.Clear(); b.Steps=0;
                     var value=Eval(expr,st,b,0);
-                    result.Add(new Evidence { Value=value,Trace="loop-enumerated "+b.Index+"="+i+" "+String.Join(" ",b.Trace) });
+                    result.Add(new Evidence { Value=value,Trace="loop-enumerated "+b.Index+"="+i+(ctx.OuterGuard?" outer-guard":"")+" "+String.Join(" ",b.Trace) });
                 }
             }
             if(b.Parameter) {
@@ -986,6 +1064,9 @@ internal static class PulsarProbe {
                 try {
                     rows=reference.Success?Table(st,reference):Expand(st,expr,null);
                     ValidateRows(rows,kind);
+                    if(reference.Success && rows.Count==0)
+                        s.EmptyBranches.Add("NO_MATCHING_ROW "+st.File+":"+n+" ["+mode+" "+name+" table-enumerated"+
+                            (contexts[st].OuterGuard?" outer-guard":"")+"] 該当行なし");
                 } catch(Unknown ex) {
                     if(ex.Message!="PARAMETER_REQUIRED") throw;
                     var fn=contexts[st].Function;
@@ -1003,7 +1084,9 @@ internal static class PulsarProbe {
                         } catch(OverflowException) { failures.Add(new Unknown("OVERFLOW"," caller="+caller.Site.File+":"+caller.Line)); }
                         Require(rows.Count<=256,"EXPANSION_LIMIT");
                     }
-                    foreach(var failure in failures) s.UnknownCall(failure.Message,st.File,n,mode,failure.Hint);
+                    if(failures.Count!=0 && rows.Count!=0) s.Partial++;
+                    for(int i=0;i<failures.Count;i++)
+                        s.UnknownCall(failures[i].Message,st.File,n,mode,failures[i].Hint,i==0);
                 }
                 foreach(var row in rows) {
                     string addr=kind+row.Value;
@@ -1106,6 +1189,8 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         outp.AppendLine(String.Format("TYPE_CHECK={0}; BASE_CHECK={1}",r.TypeChecks,r.BaseChecks));
         Counts(outp,"PLC",r.Ladder); Counts(outp,"APP",r.App);
         outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
+        outp.AppendLine("UNRESOLVED_PATHS="+r.App.UnresolvedPaths);
+        outp.AppendLine("PARTIAL="+r.App.Partial);
         foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
         if(a.Count==0 || b.Count==0) {
             outp.AppendLine("両側で比較できる証拠が不足しています。");
@@ -1116,6 +1201,7 @@ var plcBases=a.Values.SelectMany(x=>x).GroupBy(x=>BaseAddress(x.Address),StringC
         if(r.Matches>200 || r.LadderOnly>100 || r.AppOnly>100) outp.AppendLine("明細は一致200件、片側各100件まで。番地ごとの根拠は先頭5参照まで。範囲を絞ると残りを表示できます。");
         outp.AppendLine(); outp.Append(cross).Append(conflicts).Append(relations).Append(one);
         foreach(var u in r.App.Uses) outp.AppendLine((u.Mode=="registered"?"REGISTERED ":"APP_REF ")+u.Address+" "+u.Anchor());
+        foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");
             foreach(string u in r.Ladder.Notices) outp.AppendLine("PLC "+u);

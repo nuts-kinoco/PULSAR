@@ -16,9 +16,9 @@ function Assert-Probe([bool]$ok,[string]$label){
     if(!$ok){throw "FAIL $label`n$script:report"}
     $script:checks++
 }
-function Invoke-Fixture([string]$vb,[string]$plc='MOV K1 DM99999',[string]$cs=''){
+function Invoke-Fixture([string]$vb,[string]$plc='MOV K1 DM99999',[string]$cs='',[string]$catalogText=''){
     $script:runs++
-    $inputs=@{'sample.vb'=$vb; 'sample.cs'=$cs; 'synthetic.mnemonic'=$plc}
+    $inputs=@{'sample.vb'=$vb; 'sample.cs'=$cs; 'catalog.vb'=$catalogText; 'synthetic.mnemonic'=$plc}
     $hashes=@{}
     foreach($file in $inputs.Keys){
         $dir=if($file -like '*.mnemonic'){$lad}else{$app}
@@ -53,10 +53,10 @@ function Assert-Ref([string]$key,[string]$mode,[int]$line,[string]$trace='',[str
     $anchor=[regex]::Escape("$type $key ${file}:$line [$mode ")
     Assert-Report ("^"+$anchor+'.*'+$trace+'[^\n]*\]$')
 }
-function Assert-Negative([string]$body,[string]$reason,[int]$count=1){
+function Assert-Negative([string]$body,[string]$reason,[int]$count=1,[int]$paths=$count){
     Invoke-Fixture $body
     Assert-Counts 0 $count
-    Assert-Report "^UNRESOLVED_$reason=$count$"
+    Assert-Report "^UNRESOLVED_$reason=$paths$"
     $script:negative++
 }
 function Get-Line([string]$body,[string]$needle){
@@ -72,7 +72,7 @@ try {
         [void](New-Item -ItemType Directory -Path $dir)
         $created.Add($dir)
     }
-    Assert-Probe ((& $exe --version) -eq '0.4.0-probe') 'version'
+    Assert-Probe ((& $exe --version) -eq '0.4.1-probe') 'version'
     # Read the original fixture literals as data only.
     $reference=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TestProbeV3.reference.ps1'))
     $blocks=[regex]::Matches($reference,'(?ms)^\$(ladder|source)=@''\r?\n(.*?)\r?\n''@')
@@ -196,7 +196,7 @@ End Class
     Assert-Ref DM32001 write 4
     Assert-Report '^UNRESOLVED_PARAMETER_OPEN=2$'
     Assert-Negative ($pair.Replace('End Function',"no = GetInput()`n    End Function")) MULTI_ASSIGN 2
-    Assert-Negative ($pair.Replace('"32000"','GetInput()').Replace('"32010"','GetInput()')) PARAMETER_OPEN 4
+    Assert-Negative ($pair.Replace('"32000"','GetInput()').Replace('"32010"','GetInput()')) PARAMETER_OPEN 2 4
     Assert-Negative ($pair.Replace('ReadPair("',"'ReadPair(`"").Replace("Me.'","'Me.")) PARAMETER_OPEN 2
     Assert-Negative ($pair.Replace('DATABUILDERAXLibLB','Unrelated')) DEVICE_UNKNOWN 2
     $change="Private Sub Change(ByRef token As String)`n token = Pick()`n End Sub`nEnd Class"
@@ -356,6 +356,226 @@ public class Fixture {
     Assert-Counts 2 1 1
     Assert-Ref DM39006 registered 5 '' sample.cs
     Assert-Ref DM39007 write 7 '' sample.cs
+    "BASE fixtures=$script:runs assertions=$script:checks negative_fixtures=$script:negative V3=5/5"
+    $catalog=@'
+Public Class Holder
+    Public Structure Entry
+        Public area As String
+        Public digits As String
+        Public enabled As Boolean
+        Public width As Integer
+        Public payload As String
+        Public Sub New(code As String, bank As String, active As Boolean, span As Integer)
+            Me.digits = code
+            Me.area = bank
+            Me.enabled = active
+            Me.width = span
+        End Sub
+    End Structure
+    Public Grid As Entry()
+    Public Sub Setup()
+        Grid = New Entry() { _
+            New Entry("41001", "DM", True, 3), _
+            ' New Entry("41002", "EM", False, 7), _
+            New Entry("41003", "DM", False, 6),
+            New Entry("41004", "DM", True, 2),
+            New Entry("41005", "DM", False, 1)
+        }
+        ' Grid = New Entry() { New Entry("41006", "EM", True, 1) }
+    End Sub
+End Class
+'@
+    $scan=@'
+Public Class Viewer
+    Private store As Holder
+    Public Sub Visit()
+        store = New Holder()
+        store.Setup()
+        While (True)
+            If Paused() Then
+                Continue While
+            End If
+            Try
+                For j As Integer = 0 To store.Grid.Length - 1 Step 1
+                    If store.Grid(j).area = "DM" Then
+                        If store.Grid(j).enabled = True Then
+                            store.Grid(j).payload = bus.ReadDevice(DATABUILDERAXLibLB.DBPlcDevice.DKV7K_DM, store.Grid(j).digits)
+                        ElseIf store.Grid(j).enabled = False Then
+                            bus.ReadText(DATABUILDERAXLibLB.DBPlcDevice.DKV7K_DM, store.Grid(j).digits, store.Grid(j).width, store.Grid(j).payload)
+                        End If
+                    ElseIf store.Grid(j).area = "EM" Then
+                        bus.WriteDevice(DATABUILDERAXLibLB.DBPlcDevice.DKV7K_EM, store.Grid(j).digits, 1)
+                    End If
+                Next j
+            Catch ex As Exception
+                Continue While
+            End Try
+        End While
+    End Sub
+End Class
+'@
+    function Assert-Scan([string]$body,[bool]$outer,[string]$data=$catalog) {
+        Invoke-Fixture $body -catalogText $data
+        Assert-Counts 4 0
+        $read=Get-Line $body 'bus.ReadDevice'
+        $textLine=Get-Line $body 'bus.ReadText'
+        $write=Get-Line $body 'bus.WriteDevice'
+        $expected=@("41001 read $read 18","41003 read $textLine 20","41004 read $read 21","41005 read $textLine 22")
+        $actual=foreach($row in ($script:report -split "`n" | Where-Object {$_ -match '^APP_REF '})){
+            Assert-Probe ($row.Contains('outer-guard') -eq $outer) "guard $row"
+            if($row -notmatch '^APP_REF DM(\d+) sample\.vb:(\d+) \[(read|write) .*table-enumerated table=catalog\.vb:(\d+)\b'){throw "unexpected $row"}
+            "$($Matches[1]) $($Matches[3]) $($Matches[2]) $($Matches[4])"
+        }
+        Assert-Probe ((($actual | Sort-Object) -join '|') -eq ($expected -join '|')) 'full table address, mode and line list'
+        Assert-Report "^NO_MATCHING_ROW sample.vb:$write .*write WriteDevice"
+        Assert-Probe ([regex]::Matches($script:report,'(?m)^NO_MATCHING_ROW ').Count -eq 1) 'exactly one empty branch'
+    }
+    Assert-Scan $scan $true
+    # R2-1. Signed, sparse and bounded progressions. Compare every emitted index.
+    function Assert-Progression([string]$range,[int[]]$indices) {
+        $body=$loop.Replace('For p = 0 To 24', "For p As Integer = $range")
+        Invoke-Fixture $body
+        Assert-Counts ($indices.Count*2) 0
+        foreach($index in $indices){
+            Assert-Ref ('DM'+(33000+400*$index)) read 5 "loop-enumerated p=$index\b"
+            Assert-Ref ('EM'+(33000+2*$index)) write 6 "loop-enumerated p=$index\b"
+        }
+    }
+    Assert-Progression '0 To 4 Step 1' @(0,1,2,3,4)
+    Assert-Progression '1 To 6 Step +2' @(1,3,5)
+    Assert-Progression '6 To 1 Step -2' @(6,4,2)
+    Assert-Progression '0 To 900 Step (100 + 200)' @(0,300,600,900)
+    Assert-Progression '3 To 3 Step -10' @(3)
+    Assert-Negative ($loop.Replace('To 24','To 24 Step 0')) RANGE_UNKNOWN 2
+    Assert-Negative ($loop.Replace('To 24','To 24 Step -1')) RANGE_UNKNOWN 2
+    Assert-Negative ($loop.Replace('To 24','To 24 Step Unknown()')) NON_CONSTANT_BASE 2
+    Assert-Negative ($loop.Replace('To 24','To 24 Step 1.5')) NON_CONSTANT_BASE 2
+    Assert-Negative ($loop.Replace('0 To 24','512 To 0 Step -2')) EXPANSION_LIMIT 2
+    Invoke-Fixture ($loop.Replace('0 To 24','510 To 0 Step -2'))
+    Assert-Counts 512 0
+    Assert-Ref DM237000 read 5 'loop-enumerated p=510'
+    Assert-Ref EM33000 write 6 'loop-enumerated p=0'
+    function Assert-RejectedScan([string]$body,[string]$reason,[string]$data=$catalog) {
+        Invoke-Fixture $body -catalogText $data
+        Assert-Counts 0 3
+        Assert-Report "^UNRESOLVED_${reason}=3$"
+        Assert-Probe ($script:report -notmatch '(?m)^NO_MATCHING_ROW ') 'invalid proof must not become an empty branch'
+        $script:negative++
+    }
+    foreach($step in '0','2','-1','stride'){
+        Assert-RejectedScan ($scan.Replace('Step 1',"Step $step")) RANGE_UNKNOWN
+    }
+
+    # R2-2. Vary the two declaration sites, Try, Step and the enclosing block.
+    $variants=0
+    $wrappers=@(
+        @{start='';stop=''},
+        @{start="While (True)`nIf Paused() Then Continue While";stop='End While'},
+        @{start='Do';stop='Loop Until Done()'},
+        @{start="Select Case mode`nCase 1";stop='End Select'},
+        @{start='If Ready() Then';stop='End If'}
+    )
+    foreach($wrapper in $wrappers){
+        foreach($localStore in $true,$false){
+            foreach($withTry in $true,$false){
+                foreach($withStep in $true,$false){
+                    $variant=$scan -replace '(?s)While \(True\).*?End If',$wrapper.start
+                    $variant=$variant.Replace('End While',$wrapper.stop)
+                    if($localStore){
+                        $variant=$variant.Replace('Private store As Holder','').Replace('store = New Holder()', "Dim store As Holder`nstore = New Holder()")
+                    }
+                    if(!$withTry){$variant=$variant -replace '(?s)Catch ex As Exception.*?End Try','' -replace '(?m)^\s*Try\s*$',''}
+                    else{$variant=$variant -replace 'Continue While(?=\s+End Try)','Throw'}
+                    if(!$withStep){$variant=$variant.Replace(' Step 1','')}
+                    Assert-Scan $variant ($wrapper.start.Length -gt 0)
+                    $separate=$variant.Replace('For j As Integer =', "Dim j As Integer`n                For j =")
+                    Assert-Scan $separate ($wrapper.start.Length -gt 0)
+                    $variants+=2
+                }
+            }
+        }
+    }
+    Assert-Probe ($variants -eq 80) 'all variants executed'
+    $closed="While ready`nContinue While`nEnd While`nDo`nLoop Until done`nSelect Case which`nCase 1`nEnd Select`nIf paused Then`nReturn`nEnd If"
+    $after=$scan -replace '(?s)While \(True\).*?End If',$closed
+    $after=$after -replace 'End While(?=\s+End Sub)','' -replace '(?s)Catch ex As Exception.*?End Try',"Finally`nEnd Try"
+    Assert-Scan $after $false
+    $outerLoop=$loop.Replace('For p = 0 To 24',"While live`nIf skip Then Continue While`nDim delta As Integer = 2`nFor p = 0 To 3 Step delta").Replace('        Next',"Next`nEnd While")
+    Invoke-Fixture $outerLoop
+    Assert-Counts 4 0
+    Assert-Ref DM33800 read 8 'outer-guard'
+    Assert-Ref EM33004 write 9 'outer-guard'
+    foreach($action in 'Exit For','Continue For','Continue While','Exit While','Return'){
+        Assert-RejectedScan ($scan.Replace('Next j',"If Choose() Then $action`nNext j")) GUARD_UNKNOWN
+    }
+    Assert-RejectedScan ($scan.Replace('If store.Grid(j).area = "DM" Then','If Uncertain() Then')) GUARD_UNKNOWN
+
+    # R2-3. A result buffer can change. Row identity, address, and filter inputs cannot.
+    foreach($mutation in 'store.Grid(j).digits = "49999"','store.Grid(j).area = "EM"','store.Grid(j) = CreateRow()','store.Grid = Other()','ReDim store.Grid(4)','store.Grid(j).digits &= "0"'){
+        Assert-RejectedScan ($scan.Replace('Next j',"$mutation`nNext j")) TABLE_REASSIGNED
+    }
+    $byref="Sub Touch(ByRef arg As String)`narg = Pick()`nEnd Sub`nEnd Class"
+    foreach($member in 'area','digits'){
+        Assert-RejectedScan ($scan.Replace('Next j',"Touch(store.Grid(j).$member)`nNext j").Replace('End Class',$byref)) TABLE_REASSIGNED
+    }
+    Assert-RejectedScan ($scan.Replace('Next j',"UnknownHelper(store.Grid(j).digits)`nNext j")) TABLE_REASSIGNED
+    Assert-Scan ($scan.Replace('Next j',"Touch(store.Grid(j).payload)`nNext j").Replace('End Class',$byref)) $true
+    $mixed="Sub Collect(ByVal key As String, ByRef result As String)`nresult = Pick()`nEnd Sub`nEnd Class"
+    Assert-Scan ($scan.Replace('Next j',"Collect(store.Grid(j).digits,store.Grid(j).payload)`nNext j").Replace('End Class',$mixed)) $true
+    Assert-RejectedScan ($scan.Replace('Next j',"Collect(store.Grid(j).payload,store.Grid(j).digits)`nNext j").Replace('End Class',$mixed)) TABLE_REASSIGNED
+    Assert-RejectedScan ($scan.Replace('store.Grid(j).width, store.Grid(j).payload','store.Grid(j).width, store.Grid(j).area')) TABLE_REASSIGNED
+    $method="Sub ReadDevice(dev As Integer, ByRef address As String)`naddress = Pick()`nEnd Sub`nEnd Class"
+    Assert-RejectedScan ($scan.Replace('End Class',$method)) TABLE_REASSIGNED
+
+    # R2-4. No cross-type guessing, no use of commented or competing initializers.
+    Assert-Scan $scan $true ($catalog.Replace('        }', "            ' New Entry(`"41999`", `"EM`", True, 1)`n        }"))
+    Assert-RejectedScan ($scan.Replace('store As Holder','store As Elsewhere')) TABLE_UNKNOWN
+    Assert-RejectedScan $scan TABLE_UNKNOWN ($catalog.Replace('Public Class Holder','Public Class Unrelated'))
+    Assert-RejectedScan $scan TABLE_REASSIGNED ($catalog.Replace("' Grid = New Entry()", 'Grid = New Entry()'))
+    Assert-RejectedScan $scan TABLE_UNKNOWN (($catalog -split "\r?\n" | ForEach-Object {"' "+$_}) -join "`n")
+
+    # R2-5. An empty selection still requires proof for every row and predicate.
+    Assert-RejectedScan $scan TABLE_DYNAMIC ($catalog.Replace('"41005"','FromSettings()'))
+    Assert-RejectedScan $scan TABLE_CONSTRUCTOR ($catalog.Replace('Me.area = bank','Me.area = Uncertain()'))
+    Assert-RejectedScan ($scan.Replace('store.Grid(j).area = "DM"','store.Grid(k).area = "DM"')) GUARD_UNKNOWN
+    $emptyOnly=$scan.Replace('= "DM" Then','= "XX" Then')
+    Invoke-Fixture $emptyOnly -catalogText $catalog
+    Assert-Counts 0 0
+    Assert-Probe ([regex]::Matches($script:report,'(?m)^NO_MATCHING_ROW .*該当行なし$').Count -eq 3) 'all three calls are proven empty'
+    Assert-Report '^UNRESOLVED_PATHS=0$'
+    Assert-Report '^PARTIAL=0$'
+
+    # R2-6. Calls on one line are distinct. Caller paths never multiply sites.
+    $many=$pair.Replace('ReadPair("32000")','ReadPair(First())').Replace('Me.ReadPair("32010")',"ReadPair(Second())`n        ReadPair(Third())")
+    Invoke-Fixture $many
+    Assert-Counts 0 2
+    Assert-Report '^UNRESOLVED_PATHS=6$'
+    Assert-Report '^PARTIAL=0$'
+    Assert-Probe ([regex]::Matches($script:report,'(?m)^APP UNRESOLVED_PARAMETER_OPEN ').Count -eq 2) 'diagnostic per site'
+    $script:negative++
+    $oneLine=$many -replace '\r?\n        bus.WriteDevice', ' : bus.WriteDevice'
+    Invoke-Fixture $oneLine
+    Assert-Counts 0 2
+    Assert-Report '^UNRESOLVED_PATHS=6$'
+    Assert-Report '^PARTIAL=0$'
+    $script:negative++
+    $oneSite=$many -replace '(?m)^\s*bus.WriteDevice.*$',''
+    Invoke-Fixture $oneSite
+    Assert-Counts 0 1
+    Assert-Report '^UNRESOLVED_PATHS=3$'
+    Assert-Report '^PARTIAL=0$'
+    $script:negative++
+    Invoke-Fixture ($oneLine.Replace('First()', '"42001"'))
+    Assert-Counts 2 2
+    Assert-Report '^UNRESOLVED_PATHS=4$'
+    Assert-Report '^PARTIAL=2$'
+    Assert-Ref DM42001 read 3 'via-parameter'
+    Assert-Ref DM42002 write 3 'via-parameter'
+    Invoke-Fixture $pair
+    Assert-Counts 4 0
+    Assert-Report '^UNRESOLVED_PATHS=0$'
+    Assert-Report '^PARTIAL=0$'
+    "R2 generated_variants=$variants"
     "PASS fixtures=$script:runs assertions=$script:checks negative_fixtures=$script:negative V3=5/5"
 } finally {
     for($i=$created.Count-1;$i -ge 0;$i--){
