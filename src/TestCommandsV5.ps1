@@ -25,13 +25,18 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case([string[]]$other=@(),[int]$viaFields=0){
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
     Add-File $file ($code -join "`n")
     $aux=Join-Path $app "relay.$lang"
     if($other.Count){Add-File $aux ($other -join [Environment]::NewLine)}
+    if($paired){
+        $addresses=@($want | Where-Object {$_ -match ' read '} | ForEach-Object {($_ -split ' ')[2]} | Sort-Object -Unique)
+        $pairs=Join-Path $lad 'pairs.mnm'
+        Add-File $pairs (($addresses | ForEach-Object {"MOV #7 $_"}) -join [Environment]::NewLine)
+    }
     $hash=(Get-FileHash -LiteralPath $owned.ToArray()).Hash -join ','
     $rows=@(& $exe --ladder $lad --app $app)
     Assert-Result ($LASTEXITCODE -eq 0) 'CLI exit'
@@ -58,7 +63,15 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0){
     Assert-Result ($rows -contains "UNRESOLVED_PATHS=$n") 'unresolved count'
     Assert-Result ($rows -contains 'PARTIAL=0') 'partial'
     Assert-Result (@($rows -match '^REGISTERED=0 ').Count -eq 1) 'unexpected registrations'
-    Assert-Result (@($rows -match '^PLC: candidates=1; parsed=1; refs=1; unsupported=3; .*skipped=0; cap=NO').Count -eq 1) 'ladder totals'
+    if($paired){
+        $nLadder=$addresses.Count+1
+        Assert-Result (@($rows -match "^PLC: candidates=2; parsed=2; refs=$nLadder; unsupported=3; .*skipped=0; cap=NO").Count -eq 1) 'paired ladder totals'
+        Assert-Result ($rows -contains "MATCH=$($addresses.Count); LADDER_ONLY=1; APP_ONLY=0") 'paired classification'
+        Assert-Result (@($rows -match '^LADDER_ONLY DM481 ').Count -eq 1) 'only unrelated panel address is unpaired'
+        Assert-Result (!($rows -match '^APP_REF .*loop-enumerated')) 'iterator used for carried command'
+    }else{
+        Assert-Result (@($rows -match '^PLC: candidates=1; parsed=1; refs=1; unsupported=3; .*skipped=0; cap=NO').Count -eq 1) 'ladder totals'
+    }
     Assert-Result (@($rows -match '^PLC_REF DM481 panel\.MNM:1 ').Count -eq 1) 'mnemonic'
     foreach($line in 'UNSUPPORTED_EXTENSION_COUNT .old=2','UNSUPPORTED_EXTENSION_COUNT (none)=1',
         'UNSUPPORTED_EXTENSION map.OLD','UNSUPPORTED_EXTENSION two.old','UNSUPPORTED_EXTENSION README'){
@@ -68,10 +81,141 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0){
     $script:unknown+=$n
     Remove-Item -LiteralPath $file
     [void]$owned.Remove($file)
+    if($paired){
+        Remove-Item -LiteralPath $pairs
+        [void]$owned.Remove($pairs)
+    }
     if($other.Count){
         Remove-Item -LiteralPath $aux
         [void]$owned.Remove($aux)
     }
+}
+function Test-Carried([string]$form){
+    Start-Case
+    Add-Line 'void Run(bool more) {' 'Sub Run(more As Boolean)'
+    Add-Line 'string request = "RD DM6231";' 'Dim request As String = "RD DM6231"'
+    switch($form){
+        'while' {Add-Line 'while(more) {' 'While more'}
+        'do' {Add-Line 'do {' 'Do'}
+        'once' {Add-Line 'for(int k=0;k<1;k++) {' 'For k As Integer = 0 To 0'}
+        default {Add-Line 'for(int k=0;k<4;k++) {' 'For k As Integer = 0 To 3'}
+    }
+    if($form -eq 'before'){
+        Add-Line 'if(k==2) request="RD DM6234";' 'If k=2 Then request="RD DM6234"'
+    }
+    $expected=if($form -eq 'once'){'read DM6231 x1'}else{@('read DM6231 x1 conditional','read DM6234 x1 conditional')}
+    Add-Line 'link.Send(request);' 'link.Send(request)' $expected
+    if($form -ne 'before'){
+        Add-Line 'request = "RD DM6234";' 'request = "RD DM6234"'
+    }
+    switch($form){
+        'while' {Add-Line '}' 'End While'}
+        'do' {Add-Line '} while(more);' 'Loop While more'}
+        default {Add-Line '}' 'Next'}
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
+function Test-LoopLimits {
+    Start-Case
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'string query = "RD DM751";' 'Dim query As String = "RD DM751"'
+    Add-Line 'for(int k=0;k<5;k++) {' 'For k As Integer = 0 To 4'
+    Add-Line 'link.Send(query);' 'link.Send(query)' '?'
+    Add-Line 'query += "7";' 'query &= "7"'
+    Add-Line '}' 'Next'
+    Add-Line 'query = "RD DM859";' 'query = "RD DM859"'
+    Add-Line 'while(false) {' 'While False'
+    Add-Line 'query = "RD DM860";' 'query = "RD DM860"'
+    Add-Line '}' 'End While'
+    Add-Line 'link.Send(query);' 'link.Send(query)' 'read DM859 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
+function Test-Blocks {
+    Start-Case
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'var text = "RD DM6430";' 'Dim text = "RD DM6430"'
+    Add-Line 'lock(gate) {' 'SyncLock gate'
+    Add-Line 'text = "RD DM6431";' 'text = "RD DM6431"'
+    Add-Line '}' 'End SyncLock'
+    Add-Line 'link.Send(text);' 'link.Send(text)' 'read DM6431 x1'
+    Add-Line 'using(var r=Open()) {' 'Using r = Open()'
+    Add-Line 'text = "RD DM6432";' 'text = "RD DM6432"'
+    Add-Line '}' 'End Using'
+    Add-Line 'link.Send(text);' 'link.Send(text)' 'read DM6432 x1'
+    Add-Line 'try {' 'Try'
+    Add-Line 'text = "RD DM6433";' 'text = "RD DM6433"'
+    Add-Line 'Work();' 'Work()'
+    Add-Line '} catch {' 'Catch'
+    Add-Line 'text = "RD DM6434";' 'text = "RD DM6434"'
+    Add-Line '}' 'End Try'
+    Add-Line 'link.Send(text);' 'link.Send(text)' @('read DM6433 x1 conditional','read DM6434 x1 conditional')
+    Add-Line 'try { Work(); } finally {' 'Try : Work() : Finally'
+    Add-Line 'text = "RD DM6435";' 'text = "RD DM6435"'
+    Add-Line '}' 'End Try'
+    Add-Line 'link.Send(text);' 'link.Send(text)' 'read DM6435 x1'
+    Add-Line 'try { Work();' 'Try : Work()'
+    Add-Line 'text = "RD DM6436";' 'text = "RD DM6436"'
+    Add-Line '} catch {}' 'Catch : End Try'
+    Add-Line 'link.Send(text);' 'link.Send(text)' @('read DM6435 x1 conditional','read DM6436 x1 conditional')
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
+function Test-Chain([int]$length){
+    Start-Case
+    Add-Line 'bool Hop1(string msg) {' 'Function Hop1(msg As String) As Boolean'
+    Add-Line 'wire.Write(msg);' 'wire.Write(msg)'
+    Add-Line 'return true;' 'Return True'
+    Add-Line '}' 'End Function'
+    for($i=2;$i -le $length;$i++){
+        Add-Line "bool Hop$i(string arg$i) {" "Function Hop$i(arg$i As String) As Boolean"
+        Add-Line "return Hop$($i-1)(arg$i);" "Return Hop$($i-1)(arg$i)"
+        Add-Line '}' 'End Function'
+    }
+    Add-Line 'void Run() {' 'Sub Run()'
+    $name="Hop$length"
+    Add-Line ($name+'("RD DM6541");') ($name+'("RD DM6541")') 'read DM6541 x1'
+    Add-Line "$name(Choose());" "$name(Choose())" '?'
+    Add-Line ($name+'("RD DM6542");') ($name+'("RD DM6542")') 'read DM6542 x1'
+    Add-Line "$name(config.Text);" "$name(config.Text)" '?'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
+function Test-Choices([string]$form){
+    Start-Case
+    Add-Line 'void Run(int mode) {' 'Sub Run(mode As Integer)'
+    Add-Line 'var line = "RD DM6700";' 'Dim line = "RD DM6700"'
+    if($form -in 'group','jump','after','overwrite'){
+        Add-Line 'switch(3) {' 'Select Case 3'
+        if($form -eq 'after'){
+            Add-Line 'case 3: Work(); goto case 6;' 'Case 4'
+            Add-Line 'case 6:' 'Case 3, 6'
+        }elseif($form -eq 'overwrite'){
+            Add-Line 'case 3: line="RD DM6799"; goto default;' 'Case 4'
+            Add-Line 'default:' 'Case Else'
+        }elseif($form -eq 'jump'){
+            Add-Line 'case 3: goto case 6;' 'Case 4'
+            Add-Line 'case 6:' 'Case 3, 6'
+        }else{
+            Add-Line 'case 3: case 6:' 'Case 6, 3'
+        }
+        Add-Line 'line = "RD DM6701"; break;' 'line = "RD DM6701"'
+        $expect='read DM6701 x1'
+    }else{
+        Add-Line 'switch(mode) {' 'Select Case mode'
+        Add-Line 'case 1: line="RD DM6701"; break;' 'Case 1 : line = "RD DM6701"'
+        Add-Line 'case 2: line="RD DM6702"; break;' 'Case 2 : line = "RD DM6702"'
+        $expect=@('read DM6701 x1 conditional','read DM6702 x1 conditional')
+        if($form -eq 'default'){
+            Add-Line 'default: line="RD DM6703"; break;' 'Case Else : line = "RD DM6703"'
+            $expect+='read DM6703 x1 conditional'
+        }else{$expect+='read DM6700 x1 conditional'}
+    }
+    Add-Line '}' 'End Select'
+    Add-Line 'link.Send(line);' 'link.Send(line)' $expect
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
 }
 function Test-Assembly {
     Start-Case
@@ -324,6 +468,14 @@ try {
         Test-External $true
         Test-External $true $true
         foreach($mode in 'straight','writer','interrupted','read'){Test-Field $mode}
+        foreach($form in 'for','before','while','do','once'){Test-Carried $form}
+        Test-LoopLimits
+        Test-Blocks
+        Test-Chain 2
+        Test-Chain 4
+        Test-Chain 9
+        foreach($form in 'multiple','default','group','jump'){Test-Choices $form}
+        if($cs){Test-Choices 'after';Test-Choices 'overwrite'}
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

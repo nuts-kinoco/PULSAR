@@ -110,7 +110,10 @@ internal static partial class PulsarProbe {
             public bool EventHandler;
         }
         sealed class Guard {
-            public Seq Test,Choice;
+            public Seq Test;
+            public List<Seq> Choices;
+            public bool Default,Repeat,Sequential,Try,Catch;
+            public Guard Jump;
             public List<Seq> Exclude=new List<Seq>();
             public bool Loop,Unsafe,Switch,Opaque,NullTest;
             public static Guard Conditional() { return new Guard {Opaque=true}; }
@@ -165,7 +168,7 @@ internal static partial class PulsarProbe {
                 if(x.At(i)==";") { i++; continue; }
                 if(x.At(i)=="{") { CSharp(x[i++].Body,owner,fn,scope,depth+1); continue; }
                 if(x.At(i)=="do") {
-                    i=One(x,i+1,owner,fn,new List<Guard>(scope){Guard.Conditional()},depth+1);
+                    i=One(x,i+1,owner,fn,new List<Guard>(scope){new Guard {Opaque=true,Repeat=true}},depth+1);
                     if(x.At(i)=="while" && x.At(i+1)=="(") i+=2;
                     continue;
                 }
@@ -198,7 +201,8 @@ internal static partial class PulsarProbe {
                 }
                 if(x.At(i)=="{" && head.Pos("=")<0 && head.Pos("new")<0) {
                     if(Regex.IsMatch(head.At(0),"^(try|catch|finally)$")) {
-                        CSharp(x[i++].Body,owner,fn,new List<Guard>(scope){Guard.Conditional()},depth+1);
+                        var block=new Guard {Opaque=true,Sequential=head.At(0)!="catch",Try=head.At(0)=="try",Catch=head.At(0)=="catch"};
+                        CSharp(x[i++].Body,owner,fn,new List<Guard>(scope){block},depth+1);
                         continue;
                     }
                     Add(head,owner,fn,scope,null);
@@ -216,22 +220,52 @@ internal static partial class PulsarProbe {
             i+=2;
             if(op=="switch" && x.At(i)=="{") {
                 var b=x[i++].Body; var options=new List<Seq>();
-                for(int j=0;j<b.Count;j++) if(b.At(j)=="case") {
-                    int k=j+1; while(k<b.Count && b.At(k)!=":") k++;
-                    options.Add(b.Part(j+1,k));
-                }
+                var sections=new Dictionary<Guard,Seq>();
+                var labels=new Dictionary<string,Guard>();
+                Guard section=null;
                 for(int j=0;j<b.Count;) {
                     int begin=j++;
                     while(j<b.Count && b.At(j)!=":") j++;
                     if(j==b.Count) break;
-                    var g=new Guard {Switch=true,Test=test,Choice=b.At(begin)=="default"?null:b.Part(begin+1,j),Exclude=options};
+                    if(section==null) section=new Guard {Switch=true,Test=test,Choices=new List<Seq>(),Exclude=options};
+                    var label=b.Part(begin+1,j);
+                    if(b.At(begin)=="default") section.Default=true;
+                    else { section.Choices.Add(label); options.Add(label); }
+                    labels[label.Text]=section;
                     begin=++j;
-                    while(j<b.Count && b.At(j)!="case" && b.At(j)!="default") j++;
-                    CSharp(b.Part(begin,j),owner,fn,new List<Guard>(scope){g},depth+1);
+                    while(j<b.Count && (b.At(j-1)=="goto" || b.At(j)!="case" &&
+                           !(b.At(j)=="default" && b.At(j+1)==":"))) j++;
+                    if(begin==j) continue; // stacked labels share one body
+                    sections.Add(section,b.Part(begin,j));
+                    section=null;
                 }
+                // Follow unconditional transfers even after a statement. Attach
+                // the incoming labels without duplicating the target's calls.
+                foreach(var pair in sections) {
+                    var body=pair.Value;
+                    int jump=body.Pos("goto");
+                    if(jump<0 || jump>0 && body.At(jump-1)!=";" ||
+                        body.At(jump+1)!="case" && body.At(jump+1)!="default") continue;
+                    Guard destination;
+                    var tail=body.Part(jump+2);
+                    if(labels.TryGetValue(tail.Part(0,tail.Pos(";")).Text,out destination))
+                        pair.Key.Jump=destination;
+                }
+                foreach(var g in sections.Keys.Where(g=>g.Jump!=null)) {
+                    var seen=new HashSet<Guard>{g};
+                    var choices=g.Choices.Where(q=>labels[q.Text]==g).ToArray();
+                    for(var target=g.Jump;target!=null && seen.Add(target);target=target.Jump) {
+                        Check(seen.Count<=256,"EXPANSION_LIMIT");
+                        target.Choices.AddRange(choices);
+                        target.Default|=g.Default;
+                    }
+                }
+                foreach(var pair in sections)
+                    if(pair.Value.At(0)!="goto") CSharp(pair.Value,owner,fn,new List<Guard>(scope){pair.Key},depth+1);
                 return i;
             }
-            var guard=new Guard {Test=test,Header=h,Loop=op=="for" || op=="foreach",Opaque=op=="using" || op=="lock"};
+            bool loop=op=="for" || op=="foreach", block=op=="using" || op=="lock";
+            var guard=new Guard {Test=test,Header=h,Loop=loop,Repeat=loop || op=="while",Opaque=block,Sequential=block};
             i=One(x,i,owner,fn,new List<Guard>(scope){guard},depth+1);
             if(op=="if" && x.At(i)=="else")
                 i=One(x,i+1,owner,fn,new List<Guard>(scope){new Guard {Exclude=new List<Seq>{test}}},depth+1);
@@ -280,26 +314,31 @@ internal static partial class PulsarProbe {
                     }
                     if(op=="try" || op=="using" || op=="synclock" || op=="while" || op=="do") {
                         if(op=="while" || op=="do" && x.At(1)=="while")
-                            scope.Add(new Guard {Test=x.Part(op=="do"?2:1)});
+                            scope.Add(new Guard {Repeat=true,Test=x.Part(op=="do"?2:1)});
                         else if(op=="do" && x.At(1)=="until")
-                            scope.Add(new Guard {Exclude=new List<Seq>{x.Part(2)}});
-                        else scope.Add(Guard.Conditional());
+                            scope.Add(new Guard {Repeat=true,Exclude=new List<Seq>{x.Part(2)}});
+                        else scope.Add(new Guard {Opaque=true,Repeat=op=="do",Sequential=op!="do",Try=op=="try"});
                         continue;
                     }
-                    if(op=="catch" || op=="finally") continue;
+                    if(op=="catch" || op=="finally") {
+                        if(scope.Count>0) scope[scope.Count-1]=new Guard {Opaque=true,Sequential=op=="finally",Catch=op=="catch"};
+                        continue;
+                    }
                     if((x.Pos("sub")>0 || x.Pos("function")>0) && x.At(x.Count-1)=="(" &&
                         (x.At(x.Count-2)=="sub" || x.At(x.Count-2)=="function")) {
                         scope.Add(Guard.Conditional()); lambdas++; continue;
                     }
                     if(op=="for") {
                         var h=Add(x,owner,fn,scope,st);
-                        scope.Add(new Guard {Loop=true,Test=x.Part(1),Header=h}); continue;
+                        scope.Add(new Guard {Loop=true,Repeat=true,Test=x.Part(1),Header=h}); continue;
                     }
                     if(op=="select" && x.At(1)=="case") { scope.Add(new Guard {Test=x.Part(2)}); continue; }
                     if(op=="case" && scope.Count>0) {
                         var prev=scope.Last(); var list=new List<Seq>(prev.Exclude);
-                        if(prev.Choice!=null) list.Add(prev.Choice);
-                        scope[scope.Count-1]=new Guard {Switch=true,Test=prev.Test,Choice=x.At(1)=="else"?null:x.Part(1),Exclude=list};
+                        if(prev.Choices!=null) list.AddRange(prev.Choices);
+                        bool fallback=x.At(1)=="else";
+                        scope[scope.Count-1]=new Guard {Switch=true,Test=prev.Test,Default=fallback,
+                            Choices=fallback?new List<Seq>():x.Part(1).Split(),Exclude=list};
                         continue;
                     }
                     if(op=="if" && x.Pos("then")>=0 || op=="elseif" || op=="else") {
@@ -545,11 +584,14 @@ internal static partial class PulsarProbe {
             public string Trace="";
             public int Steps;
             public readonly HashSet<string> Varying=new HashSet<string>();
+            public readonly HashSet<Guard> SingleIteration=new HashSet<Guard>();
             public void Conditional() {
                 if(!Trace.Contains(" conditional")) Trace+=" conditional";
             }
             public Env() {}
-            public Env(Env other):base(other) { Trace=other.Trace; Varying.UnionWith(other.Varying); }
+            public Env(Env other):base(other) {
+                Trace=other.Trace; Varying.UnionWith(other.Varying); SingleIteration.UnionWith(other.SingleIteration);
+            }
         }
         sealed class Kind {
             public string Name;
@@ -832,8 +874,8 @@ internal static partial class PulsarProbe {
             if(g.Opaque) { env.Conditional(); return true; }
             if(g.NullTest) return Allows(g.Test,st,env,true,null,true);
             if(g.Switch) {
-                if(g.Choice!=null) return Allows(g.Test,st,env,true,g.Choice);
-                return g.Exclude.All(q=>Allows(g.Test,st,env,false,q));
+                return g.Choices.Any(q=>Allows(g.Test,st,env,true,q)) ||
+                    g.Default && g.Exclude.All(q=>Allows(g.Test,st,env,false,q));
             }
             return g.Exclude.All(q=>Allows(q,st,env,false)) && (g.Test==null || Allows(g.Test,st,env,true));
         }
@@ -950,7 +992,7 @@ internal static partial class PulsarProbe {
             if(g.Switch) return g.Test;
             return (object)(g.Exclude.FirstOrDefault()??g.Test)??g;
         }
-        List<string> Flow(List<Site> writes,int level,List<string> values,string name,Site use,Env env) {
+        List<string> Flow(List<Site> writes,int level,List<string> values,string name,Guard[] scope,Env env) {
             Check(level<100,"EXPRESSION_LIMIT");
             for(int i=0;i<writes.Count;) {
                 var s=writes[i];
@@ -959,25 +1001,44 @@ internal static partial class PulsarProbe {
                     int end=i+1;
                     while(end<writes.Count && writes[end].Scope.Length>level &&
                         Branch(writes[end].Scope[level])==group) end++;
-                    var active=use.Scope.FirstOrDefault(g=>Branch(g)==group);
+                    var active=scope.FirstOrDefault(g=>Branch(g)==group);
                     bool exhaustive=false;
                     var joined=new List<string>();
                     var arms=writes.GetRange(i,end-i).ToLookup(w=>w.Scope[level]);
-                    var assigned=new HashSet<Seq>(arms.Select(a=>a.Key.Switch?a.Key.Choice:a.Key.Test));
+                    var assigned=new HashSet<Seq>(arms.SelectMany(a=>a.Key.Choices??new List<Seq>{a.Key.Test}));
                     foreach(var arm in arms) {
                         var g=arm.Key;
                         if(active!=null && g!=active) continue;
                         if(active==g) exhaustive=true;
-                        if(active==null) {
-                            if(g.Loop || g.Opaque) { joined.Add(Hole); continue; }
+                        else if(g.Sequential) {
+                            // An earlier call in a try block may transfer control
+                            // to the handler before this assignment executes.
+                            exhaustive=!g.Try || !s.Fn.Body.TakeWhile(p=>p!=arm.First()).Any(p=>
+                                p.Scope.Contains(g) && (p.Code.Pos("(")>=0 || p.Code.At(0)=="throw"));
+                        }
+                        else if(g.Repeat) {
+                            // A send after a loop can see its exit value only
+                            // if the body can run at least once.
+                            var path=new Env(env);
+                            if(g.Loop) {
+                                try {
+                                    if(!Loop(g,s,path).Any()) continue;
+                                    exhaustive=true;
+                                } catch(Unproven) { /* keep both entry and exit */ }
+                            } else if(!MatchGuard(g,s,path)) continue;
+                        }
+                        else if(!g.Catch) {
+                            if(g.Opaque) { joined.Add(Hole); continue; }
+                            if(g.Jump!=null && arms[g.Jump].Any(w=>w.Scope.Length==level+1 &&
+                                w.Code.At(1)=="=" && w.Code.At(2)=="#literal")) continue;
                             var path=new Env(env) {Trace=""};
                             // Else covers the remaining paths only if every preceding
                             // arm wrote this variable. Otherwise the old value survives.
-                            if((g.Switch?g.Choice==null:g.Test==null) && g.Exclude.All(assigned.Contains)) exhaustive=true;
+                            if((g.Switch?g.Default:g.Test==null) && g.Exclude.All(assigned.Contains)) exhaustive=true;
                             if(!MatchGuard(g,s,path)) continue;
                             if(path.Trace.IndexOf(" conditional",StringComparison.Ordinal)<0) exhaustive=true;
                         }
-                        joined.AddRange(Flow(arm.ToList(),level+1,values,name,use,env));
+                        joined.AddRange(Flow(arm.ToList(),level+1,values,name,scope,env));
                         Check(joined.Count<=256,"EXPANSION_LIMIT");
                     }
                     if(!exhaustive) joined.AddRange(values);
@@ -1005,6 +1066,23 @@ internal static partial class PulsarProbe {
             }
             return values;
         }
+        bool LocalWrite(Site s,string name) {
+            return s.Declared==name || s.Code.At(0)==name && Changed(s,name);
+        }
+        bool Carried(Site use,string name,Guard loop) {
+            if(use.Fn==null || !loop.Repeat) return false;
+            bool written=false,prior=true;
+            foreach(var s in use.Fn.Body) {
+                if(s==use) prior=false;
+                if(!s.Scope.Contains(loop) || !LocalWrite(s,name)) continue;
+                written=true;
+                // A fresh assignment dominating the use kills the back edge.
+                int eq=s.Code.Pos("=");
+                if(prior && eq>=0 && s.Scope.SequenceEqual(use.Scope.Take(s.Scope.Length)) &&
+                    !Flat(s.Code.Part(eq+1)).Any(t=>t.S==name)) return false;
+            }
+            return written;
+        }
         List<string> Frames(Seq x,Site st,Env env,int depth=0) {
             Check(depth<36,"EXPRESSION_LIMIT");
             if(x.At(x.Count-1)=="(" && x.Part(0,x.Count-1).Text.EndsWith("ASCII.GetBytes",StringComparison.OrdinalIgnoreCase))
@@ -1014,15 +1092,27 @@ internal static partial class PulsarProbe {
                 var d=Lookup(st,name);
                 if(d!=null && d.Site.Fn==st.Fn) {
                     Check(!ByRef(st,name),"MULTI_ASSIGN");
-                    var writes=st.Fn.Body.TakeWhile(s=>s!=st).Where(s=>s.Declared==name ||
-                        s.Code.At(0)==name && Changed(s,name)).ToList();
+                    var writes=st.Fn.Body.TakeWhile(s=>s!=st).Where(s=>LocalWrite(s,name)).ToList();
                     if(writes.Count==1 && !d.Dirty && d.Expr.Count>0 && writes[0]==d.Site &&
                         d.Site.Scope.SequenceEqual(st.Scope.Take(d.Site.Scope.Length)))
                         return Frames(d.Expr,d.Site,env,depth+1);
                     int reset=writes.FindLastIndex(s=>s.Scope.SequenceEqual(st.Scope.Take(s.Scope.Length)) &&
                         s.Code.At(1)=="=" && s.Code.At(2)=="#literal");
                     if(reset>0) writes.RemoveRange(0,reset);
-                    if(writes.Count>0) return Flow(writes,0,new List<string>{Hole},name,st,env);
+                    var loop=st.Scope.FirstOrDefault(g=>!env.SingleIteration.Contains(g) && Carried(st,name,g));
+                    if(loop!=null) {
+                        int level=Array.IndexOf(st.Scope,loop)+1;
+                        var body=st.Fn.Body.Where(s=>s.Scope.Contains(loop) && LocalWrite(s,name)).ToList();
+                        var entry=Flow(writes.Where(s=>!s.Scope.Contains(loop)).ToList(),0,new List<string>{Hole},name,st.Scope,env);
+                        // A previous iteration may have taken a different branch.
+                        var exit=Flow(body,level,entry,name,new Guard[0],env);
+                        var inputs=entry.Union(exit).ToList();
+                        Check(inputs.Count<=256,"EXPANSION_LIMIT");
+                        Check(!Flow(body,level,exit,name,new Guard[0],env).Except(inputs).Any(),"LOOP_VALUE_UNKNOWN");
+                        env.Conditional();
+                        return Flow(writes.Where(s=>s.Scope.Contains(loop)).ToList(),level,inputs,name,st.Scope,env);
+                    }
+                    if(writes.Count>0) return Flow(writes,0,new List<string>{Hole},name,st.Scope,env);
                 }
             }
             return new List<string>{FramePart(x,st,env)};
@@ -1088,11 +1178,21 @@ internal static partial class PulsarProbe {
                 foreach(var env in paths) {
                     if(g.Loop) {
                         if(st.Scope.TakeWhile(p=>p!=g).Any(p=>!p.Loop)) env.Trace+=" outer-guard";
-                        try { next.AddRange(Loop(g,st,env)); }
+                        bool carried=(Sending(call) || call.Target!=null) &&
+                            call.Args.Any(a=>Flat(a).Any(t=>Id(t.S) && Carried(st,t.S,g)));
+                        try {
+                            if(!carried) next.AddRange(Loop(g,st,env));
+                            else {
+                                int iterations=Loop(g,st,env).Take(2).Count();
+                                if(iterations==1) env.SingleIteration.Add(g);
+                                if(iterations>1) env.Conditional();
+                                if(iterations>0) next.Add(env);
+                            }
+                        }
                         catch(Unproven ex) {
                             if(ex.Message=="PARAMETER_REQUIRED" && st.Fn!=null && st.Fn.Callers.Count>0 ||
                                 !Regex.IsMatch(ex.Message,"^(PARAMETER_REQUIRED|PARAMETER_OPEN|EXTERNAL_INPUT|NON_CONSTANT_BASE|TABLE_UNKNOWN)$") ||
-                                !FreshFrame(call,g)) throw;
+                                !carried && !FreshFrame(call,g)) throw;
                             var x=g.Test;
                             bool each=vb?x.At(0)=="each":g.Header.Code.At(0)=="foreach";
                             string name=x.At(vb?(each?1:0):x.Pos(each?"in":"=")-1);
@@ -1111,8 +1211,9 @@ internal static partial class PulsarProbe {
         }
         // Ordinary device APIs retain their original evidence location. For a
         // forwarding send, evaluate just the caller being reported.
-        void Visit(CallSite c,Action<Env> use,Action<string> fail,int depth,CallSite source=null) {
-            Check(depth<8,"PARAMETER_OPEN");
+        void Visit(CallSite c,Action<Env> use,Action<string> fail,int depth,CallSite source=null,CallSite[] chain=null) {
+            Check(depth<8 || chain!=null && depth<=chain.Length,"PARAMETER_OPEN");
+            if(chain!=null && depth<chain.Length) source=chain[depth];
             var f=c.Site.Fn;
             // Even a parameterless wrapper can inherit an execution guard.
             bool guarded=f!=null && f.Callers.Count==1 && f.Callers[0].Site.Fn!=f &&
@@ -1137,7 +1238,8 @@ internal static partial class PulsarProbe {
                                 try { val=Eval(caller.Args[j],caller.Site,parent); }
                                 catch(Unproven ex) {
                                     if(ex.Message=="PARAMETER_REQUIRED" && caller.Site.Fn!=null && caller.Site.Fn.Callers.Count>0) throw;
-                                    if(source!=null && Sending(c) && UsesParameter(c.Site,c.Args[0],0,name)) {
+                                    if(source!=null && (Sending(c)?UsesParameter(c.Site,c.Args[0],0,name):
+                                        chain!=null && c.Args.Any(a=>UsesParameter(c.Site,a,0,name)))) {
                                         frames=Frames(caller.Args[j],caller.Site,parent);
                                         parameter=name;
                                     }
@@ -1159,7 +1261,7 @@ internal static partial class PulsarProbe {
                                 }
                             }
                         }
-                    },fail,depth+1);
+                    },fail,depth+1,null,chain);
                 } catch(Unproven ex) { fail(ex.Message); }
             }
         }
@@ -1236,6 +1338,25 @@ internal static partial class PulsarProbe {
             return Known(c) && c.Args.Count>=2 && c.Args.Take(2).All(a=>a.Count==1 && f.Args.Contains(a.At(0))) &&
                 f.Callers.Any(k=>k.Args.Any(a=>DeviceArg(a.Text)));
         }
+        // Keep a distinct chain for each outer send. Only arguments that feed
+        // the command can extend the chain, not unrelated options or counters.
+        IEnumerable<CallSite[]> SendChains(CallSite call,int[] slots,CallSite[] path) {
+            var fn=call.Site.Fn;
+            if(fn!=null && fn.Callers.Count!=0 && path.Length<36) {
+                var used=Enumerable.Range(0,fn.Args.Count).Where(i=>slots.Any(j=>j<call.Args.Count &&
+                    UsesParameter(call.Site,call.Args[j],0,fn.Args[i]))).ToArray();
+                if(used.Length!=0) {
+                    bool extended=false;
+                    foreach(var parent in fn.Callers) {
+                        if(path.Contains(parent)) continue;
+                        extended=true;
+                        foreach(var chain in SendChains(parent,used,path.Concat(new[]{parent}).ToArray())) yield return chain;
+                    }
+                    if(extended) yield break;
+                }
+            }
+            yield return path;
+        }
         // A field value is evidence only along one call edge on the same
         // instance. Never put a caller's value into the shared definition.
         sealed class FieldPath {
@@ -1298,7 +1419,7 @@ internal static partial class PulsarProbe {
             }
             return inner;
         }
-        bool Process(CallSite c,CallSite source=null,FieldPath route=null) {
+        bool Process(CallSite c,CallSite source=null,FieldPath route=null,CallSite[] chain=null) {
             bool qualified=c.Args.Any(a=>DeviceArg(a.Text));
             if(!qualified && (Noise.IsMatch(Join(c.Receiver,c.Name)) ||
                 defs.Any(d=>d.Name==c.Receiver && d.Site.Owner==c.Site.Owner &&
@@ -1316,7 +1437,7 @@ internal static partial class PulsarProbe {
             if(!Known(c) && c.Args.Count==0) return false;
             var hits=new List<Hit>(); var failures=new List<string>();
             bool relevant=source!=null || Relevant(c);
-            var anchor=source??c;
+            var anchor=chain==null?source??c:chain.Last();
             Action<Hit,Env> record=(hit,env)=>{
                 hit.Trace+=env.Trace; hits.Add(hit);
                 Check(hits.Count<=256,"EXPANSION_LIMIT");
@@ -1341,7 +1462,7 @@ internal static partial class PulsarProbe {
                     }
                     if(hit!=null) record(hit,env);
                     else if(source!=null) failures.Add("COMMAND_FORMAT");
-                },reason=>failures.Add(reason),0,source);
+                },reason=>failures.Add(reason),0,source,chain);
             } catch(Unproven ex) { hits.Clear(); failures.Clear(); failures.Add(ex.Message); }
               catch(OverflowException) { hits.Clear(); failures.Clear(); failures.Add("OVERFLOW"); }
             if(!relevant && hits.Count==0 && !c.Args.Any(a=>a.Any(t=>t.S=="#literal" && Device.IsMatch(t.Raw.Trim('"'))))) return false;
@@ -1388,7 +1509,18 @@ internal static partial class PulsarProbe {
             foreach(var call in calls) {
                 if(handled.Contains(call)) continue;
                 try {
-                    if(Forwarding(call)) {
+                    bool forwards=Forwarding(call);
+                    if(forwards && Sending(call)) {
+                        foreach(var chain in SendChains(call,new[]{0},new CallSite[0])) {
+                            if(side.Uses.Count>=MaxFindings || side.UnresolvedSites.Count>=MaxFindings) {
+                                side.Limited=true; break;
+                            }
+                            if(Process(call,chain[0],null,chain)) {
+                                parsed.Add(call.Site.File);
+                                foreach(var step in chain) parsed.Add(step.Site.File);
+                            }
+                        }
+                    } else if(forwards) {
                         foreach(var source in call.Site.Fn.Callers)
                             if(Process(call,source)) { parsed.Add(source.Site.File); parsed.Add(call.Site.File); }
                     } else if(Process(call)) parsed.Add(call.Site.File);
