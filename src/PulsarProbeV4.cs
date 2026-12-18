@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static partial class PulsarProbe {
-    const string Version = "0.5.2-probe";
+    const string Version = "0.5.3-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -43,6 +43,8 @@ internal static partial class PulsarProbe {
         public int Headers, Structures;
         public readonly List<Use> Uses = new List<Use>();
         public readonly List<string> Notices = new List<string>();
+        public readonly List<string> UnresolvedSites = new List<string>();
+        public readonly List<string> UnsupportedFiles = new List<string>();
         public int Candidates, Parsed, Unsupported, Unresolved, Unknown, Skipped, IgnoredDirs, Dirs;
         public long Bytes;
         public bool Limited;
@@ -55,7 +57,10 @@ internal static partial class PulsarProbe {
             UnresolvedPaths++;
             if(!Reasons.ContainsKey(reason)) Reasons[reason]=0;
             Reasons[reason]++;
-            if(firstPath) Notice("UNRESOLVED_"+reason,file,line);
+            if(firstPath) {
+                if(UnresolvedSites.Count<MaxFindings) UnresolvedSites.Add("UNRESOLVED_"+reason+" "+file+":"+line);
+                else Limited=true;
+            }
             if(hint.Length!=0 || mode=="registered") Notice("CALL_DETAIL",file+":"+line+" "+mode+hint,0);
         }
         public void Notice(string status, string name, int line) {
@@ -134,10 +139,13 @@ internal static partial class PulsarProbe {
                 }
                 foreach(string file in Directory.EnumerateFiles(d)) {
                     string ext=Path.GetExtension(file).ToLowerInvariant();
-                    bool target=plc ? ext==".txt" || ext==".mnemonic" : ext==".vb" || ext==".cs";
+                    bool target=plc ? ext==".txt" || ext==".mnemonic" || ext==".mnm" : ext==".vb" || ext==".cs";
                     if(!target) {
-                        if(plc && (ext==".kv" || ext==".kpr" || ext==".lad" || ext==".kvproj"))
-                            { s.Unsupported++; s.Notice("UNSUPPORTED_EXTENSION",Relative(root,file),0); }
+                        if(plc) {
+                            s.Unsupported++;
+                            if(s.UnsupportedFiles.Count<MaxFindings) s.UnsupportedFiles.Add(Relative(root,file));
+                            else s.Limited=true;
+                        }
                         continue;
                     }
                     if(s.Candidates>=MaxFiles || s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
@@ -521,7 +529,7 @@ internal static partial class PulsarProbe {
     static readonly Regex VbVar=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|ReadOnly|Shadows)\s+)*(?:Dim|Static)\s+([A-Z_]\w*)\b");
     static readonly Regex ParamName=Rx(@"\b([A-Z_]\w*)\s+As\s+[A-Z_]\w*");
     // The qualified source spelling does not prove that the library or PLC is present.
-    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM|B|W)$");
+    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV[A-Z0-9]+_(DM|EM|FM|ZF|MR|LR|CR|CM|R|B|W|T|C|TM)$");
     static readonly Regex KnownKind=Rx(@"^(?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z|D|M|X|Y)$");
     static readonly Regex Enumish=Rx(@"(?:Device|DevType|Memory|Area|PLC|KV|Register)");
     static readonly Regex VbMember=Rx(@"^\s*([A-Z_]\w*)\s*(?:=\s*([A-Z_]\w*|\d+))?\s*$");
@@ -1215,7 +1223,7 @@ internal static partial class PulsarProbe {
                 Require(!qualified || provider && args.Count(x=>KeyenceDeviceMember.IsMatch(Qualified(x)))==1,"UNSUPPORTED_ARGUMENTS");
                 Require(!TextApi.IsMatch(name) || provider,"DEVICE_UNKNOWN");
                 Require(mode!="registered" || provider,"DEVICE_UNKNOWN");
-                if(kind==null && args.Count>1 && args[0].IndexOf("DKV7K_",StringComparison.OrdinalIgnoreCase)>=0) throw new Unknown("DEVICE_UNKNOWN");
+                if(kind==null && args.Count>1 && Regex.IsMatch(args[0],@"\bDKV[A-Za-z0-9]+_",RegexOptions.IgnoreCase)) throw new Unknown("DEVICE_UNKNOWN");
                 var reference=TableRef.Match(expr);
                 List<Evidence> rows;
                 try {
@@ -1546,6 +1554,11 @@ internal static partial class PulsarProbe {
         foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
         outp.Append(ambiguous);
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
+        foreach(var group in r.Ladder.UnsupportedFiles.GroupBy(f=>Path.GetExtension(f).ToLowerInvariant()).OrderBy(g=>g.Key)) {
+            outp.AppendLine("PLC UNSUPPORTED_EXTENSION_COUNT "+(group.Key==""?"(none)":group.Key)+"="+group.Count());
+            foreach(string f in group.OrderBy(n=>n)) outp.AppendLine("PLC UNSUPPORTED_EXTENSION "+f);
+        }
+        foreach(string u in r.App.UnresolvedSites) outp.AppendLine("APP "+u);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");
             foreach(string u in r.Ladder.Notices) outp.AppendLine("PLC "+u);
@@ -1617,7 +1630,7 @@ internal static partial class PulsarProbe {
             run=new Button { Text="照合する", Anchor=AnchorStyles.Left, AutoSize=true, Name="Analyze" };
             grid.Controls.Add(run,1,3); AcceptButton=run;
             report=new TextBox { Dock=DockStyle.Fill, Multiline=true, ReadOnly=true, ScrollBars=ScrollBars.Both, WordWrap=false,
-                Font=new Font("Consolas",10), Name="Report", Text="TXTニーモニックとC#/VB.NETを読み取ります。片側だけでも調査できます。" };
+                Font=new Font("Consolas",10), Name="Report", Text="ニーモニック（.txt / .mnemonic / .mnm）とC#/VB.NETを読み取ります。片側だけでも調査できます。" };
             grid.Controls.Add(report,0,4); grid.SetColumnSpan(report,3);
             var footer=new Label { Dock=DockStyle.Fill, TextAlign=ContentAlignment.MiddleLeft,
                 Text="静的照合のみ ／ 実機・ネットワーク接続なし ／ ファイル変更なし" };

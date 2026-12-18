@@ -5,11 +5,11 @@ $OutputEncoding=[Console]::OutputEncoding
 $out=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\out')).FullName
 if((Get-Item -LiteralPath $out).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'OUT_LINK'}
 $exe=Join-Path $out 'PulsarProbeV5.exe'
-if((& $exe --version) -cne '0.5.2-probe'){throw 'version'}
+if((& $exe --version) -cne '0.5.3-probe'){throw 'version'}
 if($Regression){
     # Both binaries see the very same files, before Invoke-Fixture removes them.
     $sourceRoot=$PSScriptRoot
-    $probeDir=Join-Path $out ('test-baseline-'+[Guid]::NewGuid().ToString('N'))
+    $probeDir=Join-Path ([IO.Path]::GetTempPath()) ('test-baseline-'+[Guid]::NewGuid().ToString('N'))
     $baseSource=Join-Path $probeDir 'V4.cs'
     $baseExe=Join-Path $probeDir 'V4.exe'
     $comparison=@{Fixtures=0; References=0; Missing=0}
@@ -65,7 +65,7 @@ if($Regression){
         [IO.Directory]::Delete($probeDir,$false)
     }
 }
-$root=Join-Path $out ('test-app-'+[Guid]::NewGuid().ToString('N'))
+$root=Join-Path ([IO.Path]::GetTempPath()) ('test-app-'+[Guid]::NewGuid().ToString('N'))
 $lad=Join-Path $root 'plc'
 $app=Join-Path $root 'app'
 $owned=[Collections.Generic.List[string]]::new()
