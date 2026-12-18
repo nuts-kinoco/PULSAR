@@ -25,7 +25,7 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal){
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal,[string]$reason){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
@@ -65,6 +65,7 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
     $r=$want.Count-$n
     Assert-Result (@($rows -match "^APP: .*refs=$r; unsupported=0; unresolved=$n; .*skipped=0; cap=NO").Count -eq 1) 'application totals'
     Assert-Result ($rows -contains "UNRESOLVED_PATHS=$n") 'unresolved count'
+    if($reason){Assert-Result ($rows -ccontains "UNRESOLVED_$reason=$n") "$reason count $($rows -match '^UNRESOLVED_')"}
     Assert-Result ($rows -contains 'PARTIAL=0') 'partial'
     Assert-Result (@($rows -match '^REGISTERED=0 ').Count -eq 1) 'unexpected registrations'
     if($paired){
@@ -108,6 +109,160 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
         Remove-Item -LiteralPath $aux
         [void]$owned.Remove($aux)
     }
+}
+function Test-CustomCommands {
+    Start-Case
+    Add-Line 'void Run(int n) {' 'Sub Run(n As Integer)'
+    $n=7200
+    foreach($call in 'unit.SendAndReceive','unit.WriteRead','bus.SendString','channel.Ask','line.Send','channel.RoundTrip'){
+        $expr=$call+'("RD DM'+(++$n)+'")'
+        Add-Line ($expr+';') $expr "read DM$n x1"
+    }
+    Add-Line 'unit.Execute("WR EM7211 6");' 'unit.Execute("WR EM7211 6")' 'write EM7211 x1'
+    Add-Line 'var request="RD FM7212";' 'Dim request="RD FM7212"'
+    Add-Line 'bus.PollWire(request);' 'bus.PollWire(request)' 'read FM7212 x1'
+    Add-Line 'bus.RoundTrip($"RD DM{n}");' 'bus.RoundTrip($"RD DM{n}")' '?'
+    foreach($api in 'Add','StartsWith','EndsWith','Contains','Equals','Format','Append','AppendLine','IndexOf','Split','Concat'){
+        $expr='history.'+$api+'("RD DM7291")'
+        Add-Line ($expr+';') $expr
+    }
+    foreach($expr in 'text.Replace("RD DM7292","")','builder.Insert(0,"WR EM7293 1")','String.Join("RD DM7294",items)','String.Compare("RD DM7295",other)'){
+        Add-Line ($expr+';') $expr
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-OutputTypes {
+    Start-Case
+    Add-Line 'private System.IO.TextWriter field;' 'Private field As System.IO.TextWriter'
+    Add-Line 'void Dump(TextWriter dst, Stream data, ILogger sink) {' 'Sub Dump(dst As TextWriter, data As Stream, sink As ILogger)'
+    Add-Line 'var sw = new StreamWriter("events.txt");' 'Dim sw = New StreamWriter("events.txt")'
+    Add-Line 'var mem = new System.IO.StringWriter();' 'Dim mem = New System.IO.StringWriter()'
+    Add-Line 'var fs = File.OpenWrite("copy.bin");' 'Dim fs = File.OpenWrite("copy.bin")'
+    Add-Line 'TextWriter local;' 'Dim local As TextWriter'
+    foreach($name in 'sw','mem','fs','field','local','Console','Debug','Trace','LogBuffer','logger','sink'){
+        $expr=$name+'.WriteLine("WR DM7301 1")'
+        Add-Line ($expr+';') $expr
+    }
+    Add-Line 'dst.Write("RD EM7302");' 'dst.Write("RD EM7302")'
+    Add-Line 'data.Write("RD EM7303");' 'data.Write("RD EM7303")'
+    Add-Line 'this.field.Write("RD EM7304");' 'Me.field.Write("RD EM7304")'
+    foreach($open in 'File.CreateText("a.txt")','System.IO.File.AppendText("b.txt")','new StreamWriter("c.txt")'){
+        Add-Line "using (var w = $open) {" "Using w = $open"
+        Add-Line 'w.WriteLine("RD DM7305");' 'w.WriteLine("RD DM7305")'
+        Add-Line '}' 'End Using'
+    }
+    Add-Line 'output.WriteLine("RD DM7306");' 'output.WriteLine("RD DM7306")' 'read DM7306 x1'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Other() {' 'Sub Other()'
+    Add-Line 'sw.WriteLine("RD DM7307");' 'sw.WriteLine("RD DM7307")' 'read DM7307 x1'
+    Add-Line 'using (TextWriter tmp = Create()) {' 'Using tmp As TextWriter = Create()'
+    Add-Line 'tmp.WriteLine("RD DM7308");' 'tmp.WriteLine("RD DM7308")'
+    Add-Line '}' 'End Using'
+    Add-Line 'var fileDst = new FileStream("trace.bin", FileMode.Create);' 'Dim fileDst As New FileStream("trace.bin", FileMode.Create)'
+    Add-Line 'fileDst.Write("RD DM7309");' 'fileDst.Write("RD DM7309")'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-DeviceChain([int]$length,[switch]$cycle){
+    Start-Case
+    Add-Line 'int Fetch1(DeviceType kind,int pos) {' 'Function Fetch1(kind As DeviceType,pos As Integer) As Integer'
+    Add-Line 'return rack.ReadDevice(kind,pos);' 'Return rack.ReadDevice(kind,pos)'
+    Add-Line '}' 'End Function'
+    for($j=2;$j -le $length;$j++){
+        Add-Line "int Fetch$j(DeviceType area,int ix) {" "Function Fetch$j(area As DeviceType,ix As Integer) As Integer"
+        if($cycle -and $j -eq $length){Add-Line "Fetch$j(area,ix);" "Fetch$j(area,ix)"}
+        Add-Line "return Fetch$($j-1)(area,ix);" "Return Fetch$($j-1)(area,ix)"
+        Add-Line '}' 'End Function'
+    }
+    foreach($arg in '317','Config.Index','Settings.Pos'){
+        Add-Line "void Run$($code.Count)() {" "Sub Run$($code.Count)()"
+        $result=if($arg -eq '317'){'read EM317'}else{'?'}
+        $kind=if($arg -eq 'Settings.Pos'){'MR'}else{'EM'}
+        Add-Line "Fetch$length(DeviceType.$kind,$arg);" "Fetch$length(DeviceType.$kind,$arg)" $result
+        Add-Line '}' 'End Sub'
+    }
+    Invoke-Case
+}
+function Test-DeviceExpressions {
+    Start-Case
+    Add-Line 'void Save(int p,DeviceType t) {' 'Sub Save(p As Integer,t As DeviceType)'
+    Add-Line 'OpStore(t,p+4);' 'OpStore(t,p+4)'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void FixedArea(int p) {' 'Sub FixedArea(p As Integer)'
+    Add-Line 'rack.ReadDevice(DeviceType.DM,p+21);' 'rack.ReadDevice(DeviceType.DM,p+21)'
+    Add-Line '}' 'End Sub'
+    foreach($op in 'Copy','Offset','Cast','Digits','Unknown','Store'){
+        Add-Line "void Op$op(DeviceType bank,int number) {" "Sub Op$op(bank As DeviceType,number As Integer)"
+        switch($op){
+            'Copy' {
+                Add-Line 'var alias=number;' 'Dim aliasNo As Integer = number'
+                Add-Line 'rack.ReadDevice(bank,alias);' 'rack.ReadDevice(bank,aliasNo)'
+            }
+            'Offset' {Add-Line 'rack.ReadDevice(bank,number+17);' 'rack.ReadDevice(bank,number+17)'}
+            'Cast' {Add-Line 'rack.ReadDevice(bank,(int)number);' 'rack.ReadDevice(bank,CInt(number))'}
+            'Digits' {Add-Line 'rack.ReadDevice(bank,number.ToString());' 'rack.ReadDevice(bank,number.ToString())'}
+            'Unknown' {Add-Line 'rack.ReadDevice(bank,Adjust(number));' 'rack.ReadDevice(bank,Adjust(number))'}
+            'Store' {
+                Add-Line 'int at; at=number+8;' 'Dim at As Integer : at=number+8'
+                Add-Line 'rack.WriteDevice(bank,at,3);' 'rack.WriteDevice(bank,at,3)'
+            }
+        }
+        Add-Line '}' 'End Sub'
+    }
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'Save(451,DeviceType.EM);' 'Save(451,DeviceType.EM)' 'write EM463'
+    Add-Line 'Save(Config.Index,DeviceType.MR);' 'Save(Config.Index,DeviceType.MR)' '?'
+    Add-Line 'FixedArea(582);' 'FixedArea(582)' 'read DM603'
+    Add-Line 'FixedArea(Settings.Pos);' 'FixedArea(Settings.Pos)' '?'
+    foreach($op in 'Copy','Offset','Cast','Digits','Unknown','Store'){
+        $result=switch($op){'Offset'{'read FM267'} 'Store'{'write FM258'} 'Unknown'{'?'} default{'read FM250'}}
+        Add-Line "Op$op(DeviceType.FM,250);" "Op$op(DeviceType.FM,250)" $result
+        Add-Line "Op$op(DeviceType.DM,Config.Index);" "Op$op(DeviceType.DM,Config.Index)" '?'
+        Add-Line "Op$op(DeviceType.EM,Settings.Pos);" "Op$op(DeviceType.EM,Settings.Pos)" '?'
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-SkippedReset {
+    Start-Case
+    Add-Line 'void Run(bool active,bool skip) {' 'Sub Run(active As Boolean, skip As Boolean)'
+    Add-Line 'var packet="RD DM5";' 'Dim packet="RD DM5"'
+    Add-Line 'while(active) {' 'While active'
+    Add-Line 'if(skip) { packet+="3"; continue; }' 'If skip Then'
+    if(!$cs){Add-Line '' 'packet &= "3" : Continue While : End If'}
+    Add-Line 'sock.Send(packet);' 'sock.Send(packet)' '?'
+    Add-Line 'packet="RD DM5";' 'packet="RD DM5"'
+    Add-Line '}' 'End While'
+    foreach($jump in 'continue','break','goto','return','throw','continueFor','exitFor'){
+        $for=$jump -match 'For$'
+        Add-Line 'packet="RD EM8";' 'packet="RD EM8"'
+        if($for){Add-Line 'for(int j=0;j<4;j++) {' 'For j As Integer=0 To 3'}
+        else{Add-Line 'while(active) {' 'While active'}
+        Add-Line 'packet+="6";' 'packet &= "6"'
+        switch($jump){
+            'continue' {Add-Line 'if(skip) continue;' 'If skip Then Continue While'}
+            'break' {Add-Line 'if(skip) break;' 'If skip Then Exit While'}
+            'goto' {Add-Line 'if(skip) goto Done;' 'If skip Then GoTo Done'}
+            'return' {Add-Line 'if(skip) return;' 'If skip Then Return'}
+            'throw' {Add-Line 'if(skip) throw new Exception();' 'If skip Then Throw New Exception()'}
+            'continueFor' {Add-Line 'if(skip) continue;' 'If skip Then Continue For'}
+            'exitFor' {Add-Line 'if(skip) break;' 'If skip Then Exit For'}
+        }
+        Add-Line 'packet="RD EM8";' 'packet="RD EM8"'
+        if($for){Add-Line '}' 'Next'}else{Add-Line '}' 'End While'}
+        if($jump -eq 'goto'){Add-Line 'Done: ;' 'Done:'}
+        Add-Line 'sock.Send(packet);' 'sock.Send(packet)' '?'
+    }
+    Add-Line 'packet="RD DM745";' 'packet="RD DM745"'
+    Add-Line 'while(active) {' 'While active'
+    Add-Line 'packet+="9";' 'packet &= "9"'
+    Add-Line 'while(skip) { break; }' 'While skip : Exit While : End While'
+    Add-Line 'packet="RD DM745";' 'packet="RD DM745"'
+    Add-Line '}' 'End While'
+    Add-Line 'sock.Send(packet);' 'sock.Send(packet)' 'read DM745 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -reason LOOP_VALUE_UNKNOWN
 }
 function Test-OrdinaryWrapper([string]$api) {
     Start-Case
@@ -614,6 +769,13 @@ try {
         Test-UncalledStores
         if($cs){Test-Verbatim}
         Test-Ordinal
+        Test-CustomCommands
+        Test-OutputTypes
+        Test-DeviceChain 2
+        Test-DeviceChain 45
+        Test-DeviceChain 3 -cycle
+        Test-DeviceExpressions
+        Test-SkippedReset
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"
