@@ -25,11 +25,13 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case {
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
     Add-File $file ($code -join "`n")
+    $aux=Join-Path $app "relay.$lang"
+    if($other.Count){Add-File $aux ($other -join [Environment]::NewLine)}
     $hash=(Get-FileHash -LiteralPath $owned.ToArray()).Hash -join ','
     $rows=@(& $exe --ladder $lad --app $app)
     Assert-Result ($LASTEXITCODE -eq 0) 'CLI exit'
@@ -46,6 +48,10 @@ function Invoke-Case {
     })
     $diff=Compare-Object $want.ToArray() $actual -CaseSensitive | Out-String
     Assert-Result (!$diff) "$diff $($rows -match '^(APP:|APP |APP_REF |REGISTERED |PARTIAL=)')"
+    if($other.Count){
+        Assert-Result (@($rows -match '^APP_REF .* via-field\b').Count -eq $viaFields) 'field trace'
+        Assert-Result (@($rows -match '^APP UNRESOLVED_\w+ relay\.').Count -eq 0) 'inner failure instead of caller'
+    }
     $n=@($want -match ' \?$').Count
     $r=$want.Count-$n
     Assert-Result (@($rows -match "^APP: .*refs=$r; unsupported=0; unresolved=$n; .*skipped=0; cap=NO").Count -eq 1) 'application totals'
@@ -62,6 +68,10 @@ function Invoke-Case {
     $script:unknown+=$n
     Remove-Item -LiteralPath $file
     [void]$owned.Remove($file)
+    if($other.Count){
+        Remove-Item -LiteralPath $aux
+        [void]$owned.Remove($aux)
+    }
 }
 function Test-Assembly {
     Start-Case
@@ -149,6 +159,106 @@ function Test-Forward([bool]$bytes) {
     Add-Line '}' 'End Sub'
     Invoke-Case
 }
+function Test-Copy([string]$style){
+    Start-Case
+    Add-Line 'bool Post(string payload, int port=7) {' 'Private Function Post(ByVal payload As String, Optional ByVal port As Integer = 7) As Boolean'
+    if($style -in 'local','replace'){
+        if($style -eq 'replace'){Add-Line 'string cache = "";' 'Dim cache As String = ""'}
+        else{Add-Line 'string cache;' 'Dim cache As String'}
+        Add-Line 'cache = payload + "\r";' 'cache = payload + vbCr'
+    }elseif($style -eq 'init'){
+        Add-Line 'var cache = payload + "\r\n";' 'Dim cache = payload & vbCrLf'
+    }else{
+        Add-Line 'var cache = payload.Trim() + "\r";' 'Dim cache = payload.Trim() & vbCr'
+    }
+    Add-Line 'byte[] packet = System.Text.Encoding.ASCII.GetBytes(cache);' 'Dim packet() As Byte = System.Text.Encoding.ASCII.GetBytes(cache)'
+    $expected=if($style -eq 'open'){'?'}
+    Add-Line 'wire.Write(packet, 0, packet.Length);' 'wire.Write(packet, 0, packet.Length)' $expected
+    Add-Line 'return true;' 'Return True'
+    Add-Line '}' 'End Function'
+    if($style -eq 'open'){Invoke-Case;return}
+    Add-Line 'void Run(int speed) {' 'Sub Run(speed As Integer)'
+    Add-Line 'var payload = "RD DM998";' 'Dim payload = "RD DM998"'
+    Add-Line 'var cache = "WR ZF00432 ";' 'Dim cache = "WR ZF00432 "'
+    Add-Line 'cache += speed.ToString();' 'cache &= speed.ToString()'
+    Add-Line 'Post(cache);' 'Post(cache)' 'write ZF432 x1'
+    Add-Line 'cache = "RD LR063";' 'cache = "RD LR063"'
+    Add-Line 'Post(cache);' 'Post(cache)' 'read LR63 x1'
+    Add-Line 'Post("RDS EM081 2", 3);' 'Post("RDS EM081 2", 3)' 'read EM81 x2'
+    Add-Line 'Post(config.Text);' 'Post(config.Text)' '?'
+    Add-Line 'Post(Build());' 'Post(Build())' '?'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-External([bool]$callers,[bool]$spaces=$false){
+    Start-Case
+    Add-Line 'bool SetLimit(int level) {' 'Function SetLimit(level As Integer) As Boolean'
+    $message=if($spaces){'$"WRS FM00076 1 { level }"'}else{'$"WRS FM00076 1 {level}"'}
+    Add-Line "string message = $message;" "Dim message As String = $message"
+    $expected=if(!$callers){'write FM76 x1'}
+    Add-Line 'var reply = line.WriteData(message);' 'Dim reply = line.WriteData(message)' $expected
+    Add-Line 'return reply == "OK";' 'Return reply = "OK"'
+    Add-Line '}' 'End Function'
+    if($callers){
+        Add-Line 'void Run() {' 'Sub Run()'
+        Add-Line 'SetLimit(config.Speed);' 'SetLimit(config.Speed)' 'write FM76 x1'
+        Add-Line 'SetLimit(17);' 'SetLimit(17)' 'write FM76 x1'
+        Add-Line '}' 'End Sub'
+    }
+    Add-Line 'void Bad(int x) {' 'Sub Bad(x As Integer)'
+    Add-Line 'line.WriteData($"WRS FM0007{x} 1 0");' 'line.WriteData($"WRS FM0007{x} 1 0")' '?'
+    Add-Line 'Log.WriteData($"WRS FM0099 1 {x}");' 'Log.WriteData($"WRS FM0099 1 {x}")'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-Field([string]$mode){
+    $script:code=[Collections.Generic.List[string]]::new()
+    Add-Line 'class Adapter {' 'Class Adapter'
+    Add-Line 'private DATABUILDERAXLib.DBPlcDevice bank;' 'Private bank As DATABUILDERAXLib.DBPlcDevice'
+    Add-Line 'private string digits;' 'Private digits As String'
+    Add-Line 'private dynamic bus;' 'Private bus As Object'
+    Add-Line 'public bool Put(DATABUILDERAXLib.DBPlcDevice area, string key, int data) {' 'Public Overloads Function Put(area As DATABUILDERAXLib.DBPlcDevice, key As String, data As Integer) As Boolean'
+    Add-Line 'bank = area;' 'bank = area'
+    Add-Line 'this.digits = key;' 'Me.digits = key'
+    if($mode -eq 'interrupted'){Add-Line 'Reset();' 'Reset()'}
+    Add-Line 'return Put(data);' 'Return Put(data)'
+    Add-Line '}' 'End Function'
+    Add-Line 'private bool Put(int data) {' 'Private Overloads Function Put(data As Integer) As Boolean'
+    if($mode -eq 'read'){
+        Add-Line 'bus.ReadDevice(this.bank, this.digits);' 'bus.ReadDevice(Me.bank, Me.digits)'
+    }else{
+        Add-Line 'bus.WriteDevice(bank, digits, data);' 'bus.WriteDevice(bank, digits, data)'
+    }
+    Add-Line 'return true;' 'Return True'
+    Add-Line '}' 'End Function'
+    Add-Line 'void Reset() {' 'Sub Reset()'
+    if($mode -eq 'straight'){
+        Add-Line 'string digits = "999";' 'Dim digits As String = "999"'
+        Add-Line 'digits = "987";' 'digits = "987"'
+    }elseif($mode -eq 'read'){
+        Add-Line 'digits += "8";' 'digits &= "8"'
+    }else{
+        Add-Line 'digits = "988";' 'digits = "988"'
+    }
+    Add-Line '}' 'End Sub'
+    Add-Line '}' 'End Class'
+    $other=$code.ToArray()
+    Start-Case
+    Add-Line 'private Adapter device;' 'Private device As Adapter'
+    Add-Line 'void Run(int n) {' 'Sub Run(n As Integer)'
+    $tag=if($mode -eq 'writer'){' conditional'}else{''}
+    $first="write CM463$tag"
+    $second="write MR84$tag"
+    $count=2
+    if($mode -eq 'read'){$first='read CM463 conditional';$second='read MR84 conditional'}
+    if($mode -eq 'interrupted'){$first=$second='?';$count=0}
+    Add-Line 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKV5000_CM, "00463", n);' 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKV5000_CM, "00463", n)' $first
+    Add-Line 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKVNano_MR, "084", 7);' 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKVNano_MR, "084", 7)' $second
+    Add-Line 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKV8K_DM, config.Id, n);' 'device.Put(DATABUILDERAXLib.DBPlcDevice.DKV8K_DM, config.Id, n)' '?'
+    Add-Line 'device.Put(config.Kind, "86", n);' 'device.Put(config.Kind, "86", n)' '?'
+    Add-Line '}' 'End Sub'
+    Invoke-Case $other $count
+}
 function Test-Devices {
     Start-Case
     Add-Line 'void Store(object kind, string id) {' 'Sub Store(kind As Object, id As String)'
@@ -209,6 +319,11 @@ try {
         Test-Forward $true
         Test-Devices
         Test-Unknown
+        foreach($style in 'local','init','trim','replace','open'){Test-Copy $style}
+        Test-External $false
+        Test-External $true
+        Test-External $true $true
+        foreach($mode in 'straight','writer','interrupted','read'){Test-Field $mode}
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

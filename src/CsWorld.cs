@@ -103,6 +103,7 @@ internal static partial class PulsarProbe {
         sealed class Method {
             public string Owner,Name;
             public List<string> Args=new List<string>();
+            public int Required;
             public HashSet<int> Ref=new HashSet<int>();
             public List<Site> Body=new List<Site>();
             public List<CallSite> Callers=new List<CallSite>();
@@ -149,7 +150,9 @@ internal static partial class PulsarProbe {
         Method Start(string owner,string name,Seq args) {
             var f=new Method {Name=name,Owner=owner};
             foreach(var a in args.Split()) {
-                int end=a.Pos("="); var names=a.Part(0,end).Where(t=>Id(t.S) && t.S!="byval" && t.S!="byref").ToList();
+                int end=a.Pos("=");
+                var names=a.Part(0,end).Where(t=>Id(t.S) && t.S!="byval" && t.S!="byref" && (!vb || t.S!="optional")).ToList();
+                if(end<0 || vb && a.Pos("optional")<0) f.Required=f.Args.Count+1;
                 if(a.Pos("byref")>=0 || a.Pos("ref")>=0 || a.Pos("out")>=0) f.Ref.Add(f.Args.Count);
                 f.Args.Add(names.Count==0?"":(vb?names.First():names.Last()).S);
             }
@@ -496,6 +499,8 @@ internal static partial class PulsarProbe {
                 var candidates=methods.Where(f=>f.Name==c.Name && SameOwner(f.Owner,owner)).ToList();
                 c.Shadow=candidates.Count!=0;
                 var exact=candidates.Where(f=>f.Args.Count==c.Args.Count).ToArray();
+                if(exact.Length==0)
+                    exact=candidates.Where(f=>f.Required<=c.Args.Count && c.Args.Count<f.Args.Count).ToArray();
                 if(exact.Length==1) {
                     c.Target=exact[0]; c.Target.Callers.Add(c);
                 }
@@ -688,6 +693,11 @@ internal static partial class PulsarProbe {
                 string callee=x.Part(0,last).Text.ToLowerInvariant();
                 if(callee.EndsWith(".tostring") && last>2 && b.Count==0)
                     return Str(Eval(x.Part(0,last-2),st,env,depth+1));
+                if(callee.EndsWith(".trim") && last>2 && b.Count==0) {
+                    string frame=TextValue(Eval(x.Part(0,last-2),st,env,depth+1));
+                    Check(frame!=null && CommandHead.IsMatch(frame.Trim()));
+                    return frame.Trim();
+                }
                 if(callee=="cint" || callee=="convert.toint32" || callee=="int.parse" || callee=="cstr") {
                     string val=Str(Eval(b,st,env,depth+1));
                     if(callee=="cstr") return val;
@@ -1121,11 +1131,13 @@ internal static partial class PulsarProbe {
                         List<string> frames=null; string parameter=null;
                         for(int j=0;j<f.Args.Count;j++) {
                             object val=null; string name=f.Args[j];
+                            // Omitted optional parameters have no caller expression.
+                            if(j>=caller.Args.Count) { bound[name]=null; continue; }
                             if(!f.Ref.Contains(j) && !ByRef(c.Site,name) && !f.Body.Any(s=>Changed(s,name))) {
                                 try { val=Eval(caller.Args[j],caller.Site,parent); }
                                 catch(Unproven ex) {
                                     if(ex.Message=="PARAMETER_REQUIRED" && caller.Site.Fn!=null && caller.Site.Fn.Callers.Count>0) throw;
-                                    if(source!=null && Sending(c) && UsesParameter(f,c.Args[0],0,name)) {
+                                    if(source!=null && Sending(c) && UsesParameter(c.Site,c.Args[0],0,name)) {
                                         frames=Frames(caller.Args[j],caller.Site,parent);
                                         parameter=name;
                                     }
@@ -1185,27 +1197,108 @@ internal static partial class PulsarProbe {
             }
             return recognized;
         }
-        bool UsesParameter(Method fn,Seq expr,int depth,string only=null) {
-            if(depth>12) return false;
+        bool UsesParameter(Site use,Seq expr,int depth=0,string only=null,HashSet<Site> visited=null) {
+            var fn=use.Fn;
+            if(depth>12 || fn.Args.Count==0) return false;
+            if(visited==null) visited=new HashSet<Site>();
             foreach(var t in Flat(expr)) {
-                if(fn.Args.Contains(t.S) && (only==null || only==t.S) ||
-                    t.S=="#literal" && fn.Args.Any(p=>(only==null || only==p) && Key(t.Raw).Contains("{"+p+"}"))) return true;
-                if(Id(t.S) && defs.Any(d=>d.Site.Fn==fn && d.Name==t.S && UsesParameter(fn,d.Expr,depth+1,only))) return true;
+                if(t.S=="#literal" && (t.Raw.StartsWith("$") || t.Raw.StartsWith("@$"))) {
+                    foreach(Match hole in Regex.Matches(t.Raw,@"(?<!\{)\{([^{}]+)\}")) {
+                        Seq part;
+                        try { part=Lex(hole.Groups[1].Value.Split(':')[0],t.Line); }
+                        catch(Unproven) { continue; }
+                        if(UsesParameter(use,part,depth+1,only,visited)) return true;
+                    }
+                }
+                if(!Id(t.S)) continue;
+                if(fn.Args.Contains(t.S) && (only==null || only==t.S)) return true;
+                if(!defs.Any(d=>d.Site.Fn==fn && d.Name==t.S)) continue;
+                // Follow the copy that reaches this use, not an initializer
+                // overwritten before it, nor a write in the caller's scope.
+                for(int i=fn.Body.IndexOf(use)-1;i>=0;i--) {
+                    var s=fn.Body[i]; var x=s.Code;
+                    int op=s.Declared==t.S?x.Pos("="):x.At(0)==t.S?1:-1;
+                    if(op<0 || (x.At(op)!="=" && x.At(op)!="+=" && x.At(op)!="&=")) continue;
+                    if(visited.Add(s) && UsesParameter(s,x.Part(op+1),depth+1,only,visited)) return true;
+                    if(x.At(op)=="=" && s.Scope.SequenceEqual(use.Scope.Take(s.Scope.Length))) break;
+                }
             }
             return false;
         }
         bool Sending(CallSite c) {
             return !c.Shadow && c.Args.Count>0 && (Transport.IsMatch(c.Name) ||
-                Regex.IsMatch(c.Name,"^Write(Async)?$",RegexOptions.IgnoreCase));
+                Regex.IsMatch(c.Name,"^Write(Data)?(Async)?$",RegexOptions.IgnoreCase));
         }
         bool Forwarding(CallSite c) {
             var f=c.Site.Fn;
             if(f==null || f.Callers.Count==0 || c.Shadow) return false;
-            if(Sending(c)) return UsesParameter(f,c.Args[0],0);
+            if(Sending(c)) return UsesParameter(c.Site,c.Args[0]);
             return Known(c) && c.Args.Count>=2 && c.Args.Take(2).All(a=>a.Count==1 && f.Args.Contains(a.At(0))) &&
                 f.Callers.Any(k=>k.Args.Any(a=>DeviceArg(a.Text)));
         }
-        bool Process(CallSite c,CallSite source=null) {
+        // A field value is evidence only along one call edge on the same
+        // instance. Never put a caller's value into the shared definition.
+        sealed class FieldPath {
+            public CallSite Transfer;
+            public Site[] Stores;
+            public bool Conditional;
+        }
+        Def InstanceField(Site st,Seq x) {
+            bool qualified=x.Count==3 && Local(x.At(0)) && x.At(1)==".";
+            if(!qualified && x.Count!=1) return null;
+            string name=x.Last().S;
+            if(!Id(name)) return null;
+            if(!qualified && (st.Fn.Args.Contains(name) || st.Fn.Body.Any(s=>s.Declared==name))) return null;
+            var d=Lookup(st,Key(x.Text));
+            return d!=null && d.Site.Fn==null && !d.Frozen?d:null;
+        }
+        bool WritesField(Site st,Def field) {
+            if(st.Fn==null || st.Owner!=field.Site.Owner || st.Code.Pos(field.Name)<0) return false;
+            int op=st.Code.At(1)=="."?3:1;
+            return Regex.IsMatch(st.Code.At(op),@"^([+\-*/%&|^]?=|\+\+|--)$") &&
+                InstanceField(st,st.Code.Part(0,op))==field;
+        }
+        IEnumerable<FieldPath> FieldPaths(CallSite sink) {
+            var fn=sink.Site.Fn;
+            if(fn==null || fn.Callers.Count==0 || sink.Args.Count<2 || !Known(sink) ||
+                !Regex.IsMatch(sink.Name,"^(Read|Write)Device$",RegexOptions.IgnoreCase)) yield break;
+            var fields=sink.Args.Take(2).Select(a=>InstanceField(sink.Site,a)).ToArray();
+            if(fields.Contains(null) || fields[0]==fields[1]) yield break;
+            foreach(var transfer in fn.Callers) {
+                var outer=transfer.Site.Fn;
+                if(outer==null || outer.Owner!=fn.Owner || !Local(transfer.Receiver)) continue;
+                var before=outer.Body.TakeWhile(s=>s!=transfer.Site).ToList();
+                var stores=fields.Select(d=>before.LastOrDefault(s=>WritesField(s,d))).ToArray();
+                if(!stores.Any(s=>s!=null && UsesParameter(s,s.Code.Part(s.Code.At(1)=="."?4:2)))) continue;
+                // Preserve the caller even if the two stores are incomplete,
+                // conditional, or interrupted by a call that could change them.
+                var route=new FieldPath {Transfer=transfer};
+                if(before.Count>=2 && stores.All(s=>s!=null && s.Scope.Length==0 &&
+                    before.IndexOf(s)>=before.Count-2 && s.Code.At(s.Code.Count-2)=="=" &&
+                    outer.Args.Contains(s.Code.Last().S)) &&
+                    transfer.Site.Scope.Length==0 && transfer.Extra.Length==0 &&
+                    sink.Site.Scope.Length==0 && sink.Extra.Length==0 &&
+                    !calls.Any(k=>k!=transfer && k.Site==transfer.Site) &&
+                    !fn.Body.TakeWhile(s=>s!=sink.Site).Any(s=>fields.Any(d=>WritesField(s,d)) || calls.Any(k=>k.Site==s))) {
+                    route.Stores=stores;
+                    route.Conditional=sites.Any(s=>s.Fn!=outer && fields.Any(d=>WritesField(s,d)));
+                }
+                yield return route;
+            }
+        }
+        Env FieldValues(CallSite sink,FieldPath route,Env outer) {
+            Check(route.Stores!=null,"FIELD_FLOW_UNKNOWN");
+            var inner=new Env {Trace=outer.Trace+" via-field"};
+            if(route.Conditional) inner.Conditional();
+            for(int i=0;i<2;i++) {
+                var s=route.Stores[i];
+                var value=Eval(s.Code.Part(s.Code.Pos("=")+1),s,outer);
+                Check(i==0?value is Kind:TextValue(value)!=null || value is int,"FIELD_VALUE_UNKNOWN");
+                inner[Key(sink.Args[i].Text)]=value;
+            }
+            return inner;
+        }
+        bool Process(CallSite c,CallSite source=null,FieldPath route=null) {
             bool qualified=c.Args.Any(a=>DeviceArg(a.Text));
             if(!qualified && (Noise.IsMatch(Join(c.Receiver,c.Name)) ||
                 defs.Any(d=>d.Name==c.Receiver && d.Site.Owner==c.Site.Owner &&
@@ -1215,7 +1308,7 @@ internal static partial class PulsarProbe {
                 !calls.Any(inner=>inner.Site.Fn==c.Target && !Noise.IsMatch(Join(inner.Receiver,inner.Name)))) return false;
             if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target &&
                 (Known(inner) || inner.Target!=null || Sending(inner)) &&
-                inner.Args.Any(a=>UsesParameter(c.Target,a,0)))) return false;
+                inner.Args.Any(a=>UsesParameter(inner.Site,a)))) return false;
             if(qualified && c.Args.Any(a=>NamedArgument.IsMatch(a.Text))) {
                 side.UnknownCall("UNSUPPORTED_ARGUMENTS",c.Site.File,c.Line,"registered",""); return true;
             }
@@ -1229,7 +1322,8 @@ internal static partial class PulsarProbe {
                 Check(hits.Count<=256,"EXPANSION_LIMIT");
             };
             try {
-                Visit(c,delegate(Env env) {
+                Visit(route==null?c:route.Transfer,delegate(Env env) {
+                    if(route!=null) env=FieldValues(c,route,env);
                     Hit hit;
                     try { hit=Resolve(c,env); }
                     catch(Unproven ex) {
@@ -1267,7 +1361,32 @@ internal static partial class PulsarProbe {
                   catch(RegexMatchTimeoutException) { skipped.Add(file); side.Notice("PATTERN_LIMIT",file,0); }
             }
             Bind();
+            var handled=new HashSet<CallSite>();
+            foreach(var sink in calls) {
+                try {
+                    var routes=FieldPaths(sink).ToList();
+                    if(routes.Count==0) continue;
+                    handled.Add(sink);
+                    foreach(var transfer in sink.Site.Fn.Callers) {
+                        handled.Add(transfer);
+                        var route=routes.FirstOrDefault(r=>r.Transfer==transfer);
+                        if(route==null) {
+                            if(Process(sink,transfer)) { parsed.Add(transfer.Site.File); parsed.Add(sink.Site.File); }
+                            continue;
+                        }
+                        var sources=transfer.Site.Fn.Callers;
+                        if(sources.Count==0 && Process(sink)) parsed.Add(sink.Site.File);
+                        foreach(var source in sources) {
+                            handled.Add(source);
+                            if(Process(sink,source,route)) {
+                                parsed.Add(source.Site.File); parsed.Add(transfer.Site.File); parsed.Add(sink.Site.File);
+                            }
+                        }
+                    }
+                } catch(RegexMatchTimeoutException) { handled.Add(sink); side.UnknownCall("PATTERN_LIMIT",sink.Site.File,sink.Line,"",""); }
+            }
             foreach(var call in calls) {
+                if(handled.Contains(call)) continue;
                 try {
                     if(Forwarding(call)) {
                         foreach(var source in call.Site.Fn.Callers)
