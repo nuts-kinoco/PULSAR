@@ -620,6 +620,9 @@ internal static partial class PulsarProbe {
         static int ParseNumber(string s) {
             int n; Check(Int32.TryParse(s,NumberStyles.Integer,CultureInfo.InvariantCulture,out n),"OVERFLOW"); return n;
         }
+        static bool Interpolated(string raw) {
+            return raw.StartsWith("$",StringComparison.Ordinal) || raw.StartsWith("@$",StringComparison.Ordinal);
+        }
         object Literal(string raw,Site st,Env env,int depth,bool command=false) {
             int p=raw.IndexOf('"');
             Check(p>=0 && raw[0]!='\'');
@@ -641,7 +644,7 @@ internal static partial class PulsarProbe {
                 Check(lines.All(l=>l.StartsWith(indent)));
                 s=String.Join("\n",lines.Select(l=>l.Substring(indent.Length)));
             }
-            if(!raw.Substring(0,p).Contains("$")) return s;
+            if(!Interpolated(raw)) return s;
             Check(!raw.StartsWith("$$"));
             var b=new StringBuilder();
             bool split=false;
@@ -703,6 +706,15 @@ internal static partial class PulsarProbe {
             Check(l.GetType()==r.GetType(),"GUARD_UNKNOWN");
             return l is Kind?Str(l)==Str(r):l.Equals(r);
         }
+        static string TrimFrame(string method,object value) {
+            string frame=TextValue(value);
+            Check(frame!=null);
+            if(method=="ltrim" || method=="trimstart") frame=frame.TrimStart();
+            else if(method=="rtrim" || method=="trimend") frame=frame.TrimEnd();
+            else frame=frame.Trim();
+            Check(CommandHead.IsMatch(frame));
+            return frame;
+        }
         object Eval(Seq x,Site st,Env env,int depth=0) {
             Check(depth<36 && ++env.Steps<4096,"EXPRESSION_LIMIT");
             Check(x.Count>0);
@@ -730,16 +742,18 @@ internal static partial class PulsarProbe {
             }
             if(first.S=="-" || first.S=="+") return checked((first.S=="-"?-1:1)*Num(Eval(x.Part(1),st,env,depth+1)));
             if(first.S=="!" || first.S=="not") return !Bool(Eval(x.Part(1),st,env,depth+1));
+            // VB allows both Trim(text) and a parameterless text.Trim call.
+            int trim=x.At(last)=="(" && x[last].Body.Count==0?last-1:vb?last:-1;
+            if(trim>=2 && x.At(trim-1)=="." && Regex.IsMatch(x.At(trim),"^Trim(Start|End)?$",RegexOptions.IgnoreCase))
+                return TrimFrame(x.At(trim).ToLowerInvariant(),Eval(x.Part(0,trim-1),st,env,depth+1));
             if(x.At(last)=="(" || x.At(last)=="[") {
                 var b=x[last].Body;
                 string callee=x.Part(0,last).Text.ToLowerInvariant();
                 if(callee.EndsWith(".tostring") && last>2 && b.Count==0)
                     return Str(Eval(x.Part(0,last-2),st,env,depth+1));
-                if(callee.EndsWith(".trim") && last>2 && b.Count==0) {
-                    string frame=TextValue(Eval(x.Part(0,last-2),st,env,depth+1));
-                    Check(frame!=null && CommandHead.IsMatch(frame.Trim()));
-                    return frame.Trim();
-                }
+                if(vb && last==1 && (callee=="trim" || callee=="ltrim" || callee=="rtrim") &&
+                    !methods.Any(m=>m.Owner==st.Owner && m.Name==callee))
+                    return TrimFrame(callee,Eval(b,st,env,depth+1));
                 if(callee=="cint" || callee=="convert.toint32" || callee=="int.parse" || callee=="cstr") {
                     string val=Str(Eval(b,st,env,depth+1));
                     if(callee=="cstr") return val;
@@ -839,7 +853,7 @@ internal static partial class PulsarProbe {
             if(env.Varying.Count==0 || expr==null) return false;
             if(depth>16) return true;
             foreach(var t in Flat(expr)) {
-                if(t.S=="#literal" && t.Raw.StartsWith("$")) {
+                if(t.S=="#literal" && Interpolated(t.Raw)) {
                     foreach(Match part in Regex.Matches(t.Raw,@"\{([^{}]+)\}"))
                         if(Varies(Lex(part.Groups[1].Value,t.Line),st,env,depth+1)) return true;
                 }
@@ -932,7 +946,7 @@ internal static partial class PulsarProbe {
         }
 
         static readonly Regex External=Rx(@"config|setting|environment|input|textbox|\.text\b|readline|argv|args\b|\.json|load\w*\(");
-        static readonly Regex Noise=Rx(@"(?:^|\.)(?:\w*(?:logger|logging|console|messagebox|exception|debug|trace|dialog|textbox|label|file|streamreader|streamwriter|database|sql|error|screen|display|window|form|toast|statusbar)\w*|log|db|ui|view|writer|reader|path|directory|eventlog|audit)(?:\.|$)|(?:^|\.)(?:log\w*|show\w*|print\w*|writeline|warn\w*|info|reporterror|raiseerror|execute\w*query|writ[e]alltext|append\w*text)$");
+        static readonly Regex Noise=Rx(@"(?:^|\.)(?:\w*(?:logger|logging|console|messagebox|exception|debug|trace|dialog|textbox|label|file|streamreader|streamwriter|database|sql|error|screen|display|window|form|toast|statusbar)\w*|log|db|ui|view|writer|reader|path|directory|eventlog|audit)(?:\.|$)|(?:^|\.)(?:log\w*|show\w*|print\w*|warn\w*|info|reporterror|raiseerror|execute\w*query|writ[e]alltext|append\w*text)$");
         static readonly Regex Transport=Rx(@"^(?:Send(?:Async|Command|Text|Line|Data)?|Transact|Transmit|Exchange|Query|Request|ExecuteCommand|Command|SendReceive)$");
         static readonly Regex CommandHead=Rx(@"^(?:RD[SE]?|WR[SE]?|STS?|RSS?)\b");
         static readonly Regex CommandAddress=new Regex(@"^((?:DM|EM|FM|ZF|R|MR|LR|CR|T|C|Z)[0-9]+|[WB][0-9A-F]+)(?:\.([USDLH]))?$");
@@ -964,9 +978,12 @@ internal static partial class PulsarProbe {
         }
         bool Known(CallSite c) { return !c.Shadow && VbAny.IsMatch(c.Raw+"("); }
         bool Relevant(CallSite c) {
-            return Known(c) || Transport.IsMatch(c.Name) || c.Args.Any(a=>DeviceArg(a.Text) ||
-                Regex.IsMatch(a.Text,@"\b(?:config\w*|settings|input)\.(?:address|device|tag|command)\b",RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(a.Text,@"(?:^|[^\w])(?:DM|EM|MR|LR|CR|FM|ZF)\b|""(?:RD[SE]?|WR[SE]?|STS?|RSS?)\s",RegexOptions.IgnoreCase));
+            // A command in a non-transport call is not evidence of a device,
+            // even when its address contains an unresolved interpolation.
+            return Known(c) || Sending(c) || c.Args.Any(a=>DeviceArg(a.Text) ||
+                !Flat(a).Any(t=>t.S=="#literal" && CommandHead.IsMatch(t.Raw.TrimStart('@','$','"',' '))) &&
+                (Regex.IsMatch(a.Text,@"\b(?:config\w*|settings|input)\.(?:address|device|tag|command)\b",RegexOptions.IgnoreCase) ||
+                 Regex.IsMatch(a.Text,@"(?:^|[^\w])(?:DM|EM|MR|LR|CR|FM|ZF)\b",RegexOptions.IgnoreCase)));
         }
         // Preserve field boundaries until Command validates the entire frame.
         // In particular, an unknown suffix on the *number* is never data.
@@ -974,7 +991,7 @@ internal static partial class PulsarProbe {
             Check(depth<36 && x.Count!=0,"EXPRESSION_LIMIT");
             try { return Str(Eval(x,st,env,depth)); }
             catch(Unproven ex) { if(ex.Message=="EXPRESSION_LIMIT") throw; }
-            if(x.Count==1 && x.At(0)=="#literal" && x[0].Raw.StartsWith("$"))
+            if(x.Count==1 && x.At(0)=="#literal" && Interpolated(x[0].Raw))
                 return Str(Literal(x[0].Raw,st,env,depth,true));
             if(x.Count==1 && x.At(0)=="(") return FramePart(x[0].Body,st,env,depth+1);
             if(x.Pos("?")>=0 || x.Pos("=")>=0) return Hole;
@@ -1026,6 +1043,11 @@ internal static partial class PulsarProbe {
                                     exhaustive=true;
                                 } catch(Unproven) { /* keep both entry and exit */ }
                             } else if(!MatchGuard(g,s,path)) continue;
+                            // With no unconditional reset, an append can change
+                            // the address on every trip. One pass is not a bound.
+                            bool reset=arm.Any(w=>w.Scope.Length==level+1 && Resets(w,name));
+                            if(!reset && arm.Any(w=>w.Code.At(1)=="+=" || w.Code.At(1)=="&=" ||
+                                w.Code.At(1)=="=" && !Resets(w,name))) throw new Unproven("LOOP_VALUE_UNKNOWN");
                         }
                         else if(!g.Catch) {
                             if(g.Opaque) { joined.Add(Hole); continue; }
@@ -1069,6 +1091,10 @@ internal static partial class PulsarProbe {
         bool LocalWrite(Site s,string name) {
             return s.Declared==name || s.Code.At(0)==name && Changed(s,name);
         }
+        static bool Resets(Site s,string name) {
+            int eq=s.Code.Pos("=");
+            return eq>=0 && !Flat(s.Code.Part(eq+1)).Any(t=>t.S==name);
+        }
         bool Carried(Site use,string name,Guard loop) {
             if(use.Fn==null || !loop.Repeat) return false;
             bool written=false,prior=true;
@@ -1077,9 +1103,7 @@ internal static partial class PulsarProbe {
                 if(!s.Scope.Contains(loop) || !LocalWrite(s,name)) continue;
                 written=true;
                 // A fresh assignment dominating the use kills the back edge.
-                int eq=s.Code.Pos("=");
-                if(prior && eq>=0 && s.Scope.SequenceEqual(use.Scope.Take(s.Scope.Length)) &&
-                    !Flat(s.Code.Part(eq+1)).Any(t=>t.S==name)) return false;
+                if(prior && s.Scope.SequenceEqual(use.Scope.Take(s.Scope.Length)) && Resets(s,name)) return false;
             }
             return written;
         }
@@ -1135,7 +1159,7 @@ internal static partial class PulsarProbe {
             }
             for(int i=0;i<values.Length;i++) {
                 var text=TextValue(values[i]);
-                if(text!=null && CommandHead.IsMatch(text)) return Command(text);
+                if(text!=null && CommandHead.IsMatch(text)) return Sending(c)?Command(text):null;
                 if(text!=null && Device.IsMatch(text)) {
                     Check(!TextApi.IsMatch(c.Name) || !known || WordLike.IsMatch(text),"DEVICE_UNKNOWN");
                     return new Hit {Address=text,Mode=i==0?mode:"registered",Trace="",Positioned=values[i] is SplitAddress};
@@ -1304,7 +1328,7 @@ internal static partial class PulsarProbe {
             if(depth>12 || fn.Args.Count==0) return false;
             if(visited==null) visited=new HashSet<Site>();
             foreach(var t in Flat(expr)) {
-                if(t.S=="#literal" && (t.Raw.StartsWith("$") || t.Raw.StartsWith("@$"))) {
+                if(t.S=="#literal" && Interpolated(t.Raw)) {
                     foreach(Match hole in Regex.Matches(t.Raw,@"(?<!\{)\{([^{}]+)\}")) {
                         Seq part;
                         try { part=Lex(hole.Groups[1].Value.Split(':')[0],t.Line); }
@@ -1329,14 +1353,13 @@ internal static partial class PulsarProbe {
         }
         bool Sending(CallSite c) {
             return !c.Shadow && c.Args.Count>0 && (Transport.IsMatch(c.Name) ||
-                Regex.IsMatch(c.Name,"^Write(Data)?(Async)?$",RegexOptions.IgnoreCase));
+                Regex.IsMatch(c.Name,"^Write(Data|Line)?(Async)?$",RegexOptions.IgnoreCase));
         }
         bool Forwarding(CallSite c) {
             var f=c.Site.Fn;
             if(f==null || f.Callers.Count==0 || c.Shadow) return false;
             if(Sending(c)) return UsesParameter(c.Site,c.Args[0]);
-            return Known(c) && c.Args.Count>=2 && c.Args.Take(2).All(a=>a.Count==1 && f.Args.Contains(a.At(0))) &&
-                f.Callers.Any(k=>k.Args.Any(a=>DeviceArg(a.Text)));
+            return Known(c) && c.Args.Count>=2 && c.Args.Take(2).All(a=>a.Count==1 && f.Args.Contains(a.At(0)));
         }
         // Keep a distinct chain for each outer send. Only arguments that feed
         // the command can extend the chain, not unrelated options or counters.
@@ -1424,7 +1447,7 @@ internal static partial class PulsarProbe {
             if(!qualified && (Noise.IsMatch(Join(c.Receiver,c.Name)) ||
                 defs.Any(d=>d.Name==c.Receiver && d.Site.Owner==c.Site.Owner &&
                      (d.Site.Fn==null || d.Site.Fn==c.Site.Fn) && Noise.IsMatch(d.Type)) ||
-                Regex.IsMatch(c.Name,@"^(ToString|CInt|CStr|ToInt32|GetBytes|nameof|GetType|Parse|Format|Concat)$",RegexOptions.IgnoreCase))) return false;
+                Regex.IsMatch(c.Name,@"^(ToString|CInt|CStr|ToInt32|GetBytes|nameof|GetType|Parse|Format|Concat|Trim(Start|End)?|LTrim|RTrim)$",RegexOptions.IgnoreCase))) return false;
             if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target && Noise.IsMatch(Join(inner.Receiver,inner.Name))) &&
                 !calls.Any(inner=>inner.Site.Fn==c.Target && !Noise.IsMatch(Join(inner.Receiver,inner.Name)))) return false;
             if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target &&
@@ -1488,6 +1511,7 @@ internal static partial class PulsarProbe {
                     var routes=FieldPaths(sink).ToList();
                     if(routes.Count==0) continue;
                     handled.Add(sink);
+                    bool reportedOpen=false;
                     foreach(var transfer in sink.Site.Fn.Callers) {
                         handled.Add(transfer);
                         var route=routes.FirstOrDefault(r=>r.Transfer==transfer);
@@ -1496,7 +1520,11 @@ internal static partial class PulsarProbe {
                             continue;
                         }
                         var sources=transfer.Site.Fn.Callers;
-                        if(sources.Count==0 && Process(sink)) parsed.Add(sink.Site.File);
+                        // All uncalled setters share this single open sink.
+                        if(sources.Count==0 && !reportedOpen) {
+                            reportedOpen=true;
+                            if(Process(sink)) parsed.Add(sink.Site.File);
+                        }
                         foreach(var source in sources) {
                             handled.Add(source);
                             if(Process(sink,source,route)) {

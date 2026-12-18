@@ -25,13 +25,17 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired){
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
     Add-File $file ($code -join "`n")
     $aux=Join-Path $app "relay.$lang"
     if($other.Count){Add-File $aux ($other -join [Environment]::NewLine)}
+    if($ordinal){
+        $extra=@('alpha.old','Zeta.old','last.a_','first.a0')
+        foreach($name in $extra){Add-File (Join-Path $lad $name) 'MOV #7 DM968'}
+    }
     if($paired){
         $addresses=@($want | Where-Object {$_ -match ' read '} | ForEach-Object {($_ -split ' ')[2]} | Sort-Object -Unique)
         $pairs=Join-Path $lad 'pairs.mnm'
@@ -69,11 +73,26 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired){
         Assert-Result ($rows -contains "MATCH=$($addresses.Count); LADDER_ONLY=1; APP_ONLY=0") 'paired classification'
         Assert-Result (@($rows -match '^LADDER_ONLY DM481 ').Count -eq 1) 'only unrelated panel address is unpaired'
         Assert-Result (!($rows -match '^APP_REF .*loop-enumerated')) 'iterator used for carried command'
+    }elseif($ordinal){
+        Assert-Result (@($rows -match '^PLC: candidates=1; parsed=1; refs=1; unsupported=7; .*skipped=0; cap=NO').Count -eq 1) 'ordinal ladder totals'
+        $order=@('UNSUPPORTED_EXTENSION_COUNT (none)=1','UNSUPPORTED_EXTENSION README',
+            'UNSUPPORTED_EXTENSION_COUNT .a0=1','UNSUPPORTED_EXTENSION first.a0',
+            'UNSUPPORTED_EXTENSION_COUNT .a_=1','UNSUPPORTED_EXTENSION last.a_',
+            'UNSUPPORTED_EXTENSION_COUNT .old=4','UNSUPPORTED_EXTENSION Zeta.old',
+            'UNSUPPORTED_EXTENSION alpha.old','UNSUPPORTED_EXTENSION map.OLD','UNSUPPORTED_EXTENSION two.old')
+        $found=@($rows -cmatch '^PLC UNSUPPORTED_EXTENSION' -creplace '^PLC ','')
+        Assert-Result (($found -join '|') -ceq ($order -join '|')) "ordinal order $found"
+        foreach($name in $extra){
+            $path=Join-Path $lad $name
+            Remove-Item -LiteralPath $path
+            [void]$owned.Remove($path)
+        }
     }else{
         Assert-Result (@($rows -match '^PLC: candidates=1; parsed=1; refs=1; unsupported=3; .*skipped=0; cap=NO').Count -eq 1) 'ladder totals'
     }
     Assert-Result (@($rows -match '^PLC_REF DM481 panel\.MNM:1 ').Count -eq 1) 'mnemonic'
-    foreach($line in 'UNSUPPORTED_EXTENSION_COUNT .old=2','UNSUPPORTED_EXTENSION_COUNT (none)=1',
+    $oldCount=if($ordinal){4}else{2}
+    foreach($line in "UNSUPPORTED_EXTENSION_COUNT .old=$oldCount",'UNSUPPORTED_EXTENSION_COUNT (none)=1',
         'UNSUPPORTED_EXTENSION map.OLD','UNSUPPORTED_EXTENSION two.old','UNSUPPORTED_EXTENSION README'){
         Assert-Result ($rows -ccontains "PLC $line") $line
     }
@@ -89,6 +108,117 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired){
         Remove-Item -LiteralPath $aux
         [void]$owned.Remove($aux)
     }
+}
+function Test-OrdinaryWrapper([string]$api) {
+    Start-Case
+    Add-Line 'int Sample(DeviceType area, int slot) {' 'Function Sample(area As DeviceType, slot As Integer) As Integer'
+    Add-Line "return rack.Read$api(area, slot);" "Return rack.Read$api(area, slot)"
+    Add-Line '}' 'End Function'
+    Add-Line 'void Push(DeviceType area, int slot, int data) {' 'Sub Push(area As DeviceType, slot As Integer, data As Integer)'
+    Add-Line "rack.Write$api(area, slot, data);" "rack.Write$api(area, slot, data)"
+    Add-Line '}' 'End Sub'
+    Add-Line 'void First() {' 'Sub First()'
+    Add-Line 'Sample(DeviceType.EM, 371);' 'Sample(DeviceType.EM, 371)' 'read EM371'
+    Add-Line 'Sample(DeviceType.MR, cfg.Port);' 'Sample(DeviceType.MR, cfg.Port)' '?'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Second() {' 'Sub Second()'
+    Add-Line 'Sample(DeviceType.DM, options.Start);' 'Sample(DeviceType.DM, options.Start)' '?'
+    Add-Line 'Push(DeviceType.FM, 793, 1);' 'Push(DeviceType.FM, 793, 1)' 'write FM793'
+    Add-Line 'Push(DeviceType.EM, IndexOfRow(), 0);' 'Push(DeviceType.EM, IndexOfRow(), 0)' '?'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-AfterLoop {
+    Start-Case
+    Add-Line 'void Run(bool active, int limit) {' 'Sub Run(active As Boolean, limit As Integer)'
+    Add-Line 'var cmd = "RD EM8";' 'Dim cmd = "RD EM8"'
+    Add-Line 'while(active) { cmd += "4"; }' 'While active : cmd &= "4" : End While'
+    Add-Line 'port.Send(cmd);' 'port.Send(cmd)' '?'
+    Add-Line 'cmd = "RD DM7";' 'cmd = "RD DM7"'
+    Add-Line 'for(int j=0;j<limit;j++) { cmd += "2"; }' 'For j As Integer = 1 To limit : cmd += "2" : Next'
+    Add-Line 'port.Send(cmd);' 'port.Send(cmd)' '?'
+    Add-Line 'cmd = "RD LR3";' 'cmd = "RD LR3"'
+    Add-Line 'do { cmd = cmd + "6"; } while(active);' 'Do : cmd = cmd & "6" : Loop While active'
+    Add-Line 'port.Send(cmd);' 'port.Send(cmd)' '?'
+    Add-Line 'cmd = "RD MR4";' 'cmd = "RD MR4"'
+    Add-Line 'for(int k=1;k<=3;k++) { cmd += "5"; }' 'For k As Integer = 1 To 3 : cmd &= "5" : Next'
+    Add-Line 'port.Send(cmd);' 'port.Send(cmd)' '?'
+    Add-Line 'cmd = "RD DM811";' 'cmd = "RD DM811"'
+    Add-Line 'while(false) { cmd += "0"; }' 'While False : cmd &= "0" : End While'
+    Add-Line 'port.Send(cmd);' 'port.Send(cmd)' 'read DM811 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-NonTransport {
+    Start-Case
+    Add-Line 'void Run(int value) {' 'Sub Run(value As Integer)'
+    Add-Line 'var hint = "RDS ZF881 4";' 'Dim hint = "RDS ZF881 4"'
+    foreach($expr in 'entries.Add("RD MR851")','text.StartsWith("WR FM852 1")','text.Contains(hint)',
+        'text.Equals("ST MR854")','String.Format("RD DM855")','builder.Append("RD DM856")',
+        'Remember("WR EM857 7")','entries.Add($"WR DM858 {value}")','Console.WriteLine("RD DM859")',
+        'Log.WriteLine("RD DM860")','File.Write("RD DM861")','pane.Preview(hint)',
+        'entries.Add($"RD DM{value}")','pane.Preview($"WR DM{value} 1")','text.Contains($"RD {config.Address}")'){
+        Add-Line ($expr+';') $expr
+    }
+    Add-Line 'port.WriteLine("RD DM862");' 'port.WriteLine("RD DM862")' 'read DM862 x1'
+    Add-Line 'port.Write("WR EM863 7");' 'port.Write("WR EM863 7")' 'write EM863 x1'
+    Add-Line 'port.Send("RD FM864");' 'port.Send("RD FM864")' 'read FM864 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-TrimCalls {
+    Start-Case
+    $forms=if($cs){'msg.Trim()','msg.TrimStart()','msg.TrimEnd()'}else{'Trim(msg)','LTrim(msg)','RTrim(msg)','msg.Trim','msg.TrimEnd()','msg.Trim()'}
+    for($i=0;$i -lt $forms.Count;$i++){
+        Add-Line "void Clean$i(string msg) {" "Sub Clean$i(msg As String)"
+        Add-Line "socket.Send($($forms[$i]));" "socket.Send($($forms[$i]))"
+        Add-Line '}' 'End Sub'
+    }
+    Add-Line 'void Run() {' 'Sub Run()'
+    for($i=0;$i -lt $forms.Count;$i++){
+        foreach($n in 913,937){
+            $addr='DM'+($n+$i)
+            $arg=if($forms[$i] -match 'LTrim|TrimStart'){"  RD $addr"}else{"RD $addr  "}
+            $expr='Clean'+$i+'("'+$arg+'")'
+            Add-Line ($expr+';') $expr "read $addr x1"
+        }
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-UncalledStores {
+    Start-Case
+    Add-Line 'DeviceType bank;' 'Private bank As DeviceType'
+    Add-Line 'int address;' 'Private address As Integer'
+    Add-Line 'void Poll() {' 'Sub Poll()'
+    Add-Line 'rack.ReadDevice(bank,address);' 'rack.ReadDevice(bank,address)' '?'
+    Add-Line '}' 'End Sub'
+    foreach($name in 'Init','Restore'){
+        Add-Line "void $name(DeviceType area, int slot) {" "Sub $name(area As DeviceType, slot As Integer)"
+        Add-Line 'this.bank = area;' 'Me.bank = area'
+        Add-Line 'this.address = slot;' 'Me.address = slot'
+        Add-Line 'Poll();' 'Poll()'
+        Add-Line '}' 'End Sub'
+    }
+    Invoke-Case
+}
+function Test-Verbatim {
+    Start-Case
+    Add-Line 'void Run(int speed) {' ''
+    Add-Line 'port.Send($@"WR FM00415 {speed}");' '' 'write FM415 x1'
+    Add-Line 'port.Send(@$"WR FM00416 {speed}");' '' 'write FM416 x1'
+    Add-Line 'var body = @$"WRS EM00417 1 {speed}";' ''
+    Add-Line 'port.Send(body);' '' 'write EM417 x1'
+    Add-Line 'port.Send(@$"WR FM004{speed} 0");' '' '?'
+    Add-Line '}' ''
+    Invoke-Case
+}
+function Test-Ordinal {
+    Start-Case
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'port.Send("RD DM481");' 'port.Send("RD DM481")' 'read DM481 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -ordinal
 }
 function Test-Carried([string]$form){
     Start-Case
@@ -476,6 +606,14 @@ try {
         Test-Chain 9
         foreach($form in 'multiple','default','group','jump'){Test-Choices $form}
         if($cs){Test-Choices 'after';Test-Choices 'overwrite'}
+        Test-OrdinaryWrapper 'Device'
+        Test-OrdinaryWrapper 'Word'
+        Test-AfterLoop
+        Test-NonTransport
+        Test-TrimCalls
+        Test-UncalledStores
+        if($cs){Test-Verbatim}
+        Test-Ordinal
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

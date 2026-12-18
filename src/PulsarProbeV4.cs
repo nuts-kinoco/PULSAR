@@ -1542,7 +1542,7 @@ internal static partial class PulsarProbe {
         outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
         outp.AppendLine("UNRESOLVED_PATHS="+r.App.UnresolvedPaths);
         outp.AppendLine("PARTIAL="+r.App.Partial);
-        foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
+        foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key,StringComparer.Ordinal)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
         if(a.Count==0 || b.Count==0) {
             outp.AppendLine("両側で比較できる証拠が不足しています。");
             if(a.Count==0) outp.AppendLine("PLC担当への質問：テキスト形式のニーモニック出力と番地の根拠行はどれですか？");
@@ -1554,9 +1554,9 @@ internal static partial class PulsarProbe {
         foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
         outp.Append(ambiguous);
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
-        foreach(var group in r.Ladder.UnsupportedFiles.GroupBy(f=>Path.GetExtension(f).ToLowerInvariant()).OrderBy(g=>g.Key)) {
+        foreach(var group in r.Ladder.UnsupportedFiles.GroupBy(f=>Path.GetExtension(f).ToLowerInvariant()).OrderBy(g=>g.Key,StringComparer.Ordinal)) {
             outp.AppendLine("PLC UNSUPPORTED_EXTENSION_COUNT "+(group.Key==""?"(none)":group.Key)+"="+group.Count());
-            foreach(string f in group.OrderBy(n=>n)) outp.AppendLine("PLC UNSUPPORTED_EXTENSION "+f);
+            foreach(string f in group.OrderBy(n=>n,StringComparer.Ordinal)) outp.AppendLine("PLC UNSUPPORTED_EXTENSION "+f);
         }
         foreach(string u in r.App.UnresolvedSites) outp.AppendLine("APP "+u);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
