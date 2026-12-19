@@ -148,7 +148,7 @@ internal static partial class PulsarProbe {
             public Method Target;
             public bool Shadow;
             public bool CommandInput;
-            public string RawReceiver;
+            public bool OutputChain;
             public Guard[] Extra;
         }
         readonly List<Method> methods=new List<Method>();
@@ -528,7 +528,7 @@ internal static partial class PulsarProbe {
                     var extra=guards;
                     if(x.At(n-1)=="?." || x.Part(r,n).Pos("?.")>=0) extra=With(extra,Guard.Conditional());
                     if(x.At(r-1)!="new") calls.Add(new CallSite {Site=site,Name=x.At(n),Raw=x[n].Raw,Extra=extra,
-                        Receiver=r==n?"":Key(x.Part(r,n-1).Text),RawReceiver=r==n?"":x[n-2].Raw,Line=x[n].Line,Args=t.Body.Split()});
+                        Receiver=r==n?"":Key(x.Part(r,n-1).Text),OutputChain=IsOutputChain(x,n),Line=x[n].Line,Args=t.Body.Split()});
                 }
                 if(vb && x.At(n)=="if" && t.S=="(") {
                     var arms=t.Body.Split();
@@ -1018,10 +1018,27 @@ internal static partial class PulsarProbe {
         static readonly Regex External=Rx(@"config|setting|environment|input|textbox|\.text\b|readline|argv|args\b|\.json|load\w*\(");
         static readonly Regex Noise=Rx(@"^(?:messagebox|debug|trace|dialog|textbox|label|database|sql|screen|display|window|toast|statusbar|file|db|ui|view|path|directory|eventlog|audit|assert|regex)$");
         static readonly Regex DisplayApi=Rx(@"^(?:msgbox|settooltip|show|showmessage|print|println|warn|info|reporterror|raiseerror|execute\w*query|writealltext|append\w*text)$");
-        static bool LogName(string raw) {
+        static string Words(string raw) {
             // Use the source spelling, before VB's case folding.
-            string words=Regex.Replace(raw,@"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])","_");
-            return Regex.IsMatch(words,@"(?:^|_)(?:log|logger|logging|trace|tracer|console|(?:log|trace|file|debug)_writer)$",RegexOptions.IgnoreCase);
+            return Regex.Replace(raw,@"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])","_");
+        }
+        static readonly Regex LogReceiver=Rx(@"(?:^|_)(?:log|logger|logging|trace|tracer|console|log_?(?:helper|manager)|(?:log|trace|file|debug)_?writer)\d*$");
+        static readonly Regex LabelName=Rx(@"^(?:lbl\w*|label\d*|\w+label\d*)$");
+        static readonly Regex PossibleOutput=Rx(@"(?:^|_)log$|^(?:log_?(?:info|error|warning|debug|message)|(?:show|print|display|set|update)_?(?:status|message|log)|(?:read|write|send)_?log|warn_?user)$");
+        static bool IsOutputChain(Seq x,int n) {
+            // Walk only receiver components. Arguments of a factory call are
+            // not part of its name and must not influence the destination.
+            int i=n;
+            while(x.At(i-1)=="." || x.At(i-1)=="?.") {
+                i-=2;
+                while(x.At(i)=="(" || x.At(i)=="[") i--;
+                if(!Id(x.At(i))) break;
+                string raw=x[i].Raw;
+                if(LogReceiver.IsMatch(Words(raw))) return true;
+                if(i==n-2 && (Noise.IsMatch(raw) ||
+                    String.Equals(x.At(n),"SetText",StringComparison.OrdinalIgnoreCase) && LabelName.IsMatch(raw))) return true;
+            }
+            return false;
         }
         static readonly Regex Transport=Rx(@"^(?:Send(?:Async|Command|Text|Line|Data)?|Transact|Transmit|Exchange|Query|Request|ExecuteCommand|Command|SendReceive)$");
         static readonly Regex TextOperation=Rx(@"^(?:Add(?:Range|First|Last)?|Try(?:Add|GetValue|Parse)|StartsWith|EndsWith|Contains(?:Key|Value)?|Equals|Format|Append(?:Line|Format)?|Insert|(?:Last)?IndexOf(?:Any)?|Replace|Split|Join|Concat|Compare(?:To|Ordinal)?|Remove(?:All|At|Range)?|Remember|Preview)$");
@@ -1103,10 +1120,20 @@ internal static partial class PulsarProbe {
             return false;
         }
         bool OutputCall(CallSite c,CallSite[] chain=null) {
-            if(Noise.IsMatch(c.RawReceiver) || LogName(c.RawReceiver) || DisplayApi.IsMatch(c.Name)) return true;
+            if(c.Target!=null) return false; // Let the bound body decide.
+            if(c.OutputChain || DisplayApi.IsMatch(c.Name)) return true;
             if(c.Args.Any(a=>(a.Pos("=>")>=0 || vb && a.Pos("function")>=0) &&
                 (a.Pos(vb?"=":"==")>=0 || a.Any(t=>cmp.Equals(t.S,Key("Equals")))))) return true;
             return c.Receiver!="" && OutputReceiver(c.Site,c.Receiver,new HashSet<Def>(),false,chain,0);
+        }
+        bool OutputBody(Method method) {
+            var inner=calls.Where(c=>c.Site.Fn==method).ToList();
+            if(inner.Count!=0) return inner.All(c=>OutputCall(c));
+            return method.Body.Count!=0 && method.Body.All(s=>{
+                int eq=s.Code.Pos("=");
+                return eq>=3 && cmp.Equals(s.Code.At(eq-1),Key("Text")) &&
+                    s.Code.At(eq-2)=="." && LabelName.IsMatch(s.Code.At(eq-3));
+            });
         }
         static readonly Regex CommandHead=Rx(@"^(?:RD[SE]?|WR[SE]?|STS?|RSS?)\b");
         static readonly Regex CommandAddress=new Regex(@"^((?:DM|EM|FM|ZF|R|MR|LR|CR|T|C|Z)[0-9]+|[WB][0-9A-F]+)(?:\.([USDLH]))?$");
@@ -1114,7 +1141,7 @@ internal static partial class PulsarProbe {
         const string Hole="\u0001";
         sealed class Hit {
             public string Address,Mode,Trace;
-            public bool Positioned;
+            public bool Positioned,IsCommand;
         }
         static Hit Command(string text) {
             var a=text.TrimEnd('\r','\n').Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries);
@@ -1133,7 +1160,7 @@ internal static partial class PulsarProbe {
             }
             Check(a.Length-start==(write?count:0),"COMMAND_FORMAT");
             if(write) Check(a.Skip(start).All(v=>v==Hole || Regex.IsMatch(v,m.Groups[2].Value=="H"?"^[0-9A-F]{1,4}$":@"^[+-]?[0-9]+$")),"COMMAND_FORMAT");
-            return new Hit {Address=address,Mode=write || force?"write":"read",Positioned=true,
+            return new Hit {Address=address,Mode=write || force?"write":"read",Positioned=true,IsCommand=true,
                 Trace=" command="+a[0]+" count="+count+(a.Contains(Hole)?" dynamic-data":"")};
         }
         bool Known(CallSite c) { return !c.Shadow && VbAny.IsMatch(c.Raw+"("); }
@@ -1835,8 +1862,7 @@ internal static partial class PulsarProbe {
             bool qualified=c.Args.Any(a=>DeviceArg(a.Text));
             if(!qualified && (OutputCall(c,chain) ||
                 Regex.IsMatch(c.Name,@"^(ToString|CInt|CStr|ToInt32|GetBytes|nameof|GetType|Parse|Format|Concat|Trim(Start|End)?|LTrim|RTrim)$",RegexOptions.IgnoreCase))) return false;
-            if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target && OutputCall(inner)) &&
-                !calls.Any(inner=>inner.Site.Fn==c.Target && !OutputCall(inner))) return false;
+            if(c.Target!=null && OutputBody(c.Target)) return false;
             if(c.Target!=null && calls.Any(inner=>inner.Site.Fn==c.Target &&
                 (Known(inner) || inner.Target!=null || Sending(inner)) &&
                 inner.Args.Any(a=>UsesParameter(inner.Site,a)))) return false;
@@ -1885,6 +1911,13 @@ internal static partial class PulsarProbe {
                 failures.Add("PARAMETER_OPEN");
             }
             if(!relevant && hits.Count==0 && !c.Args.Any(a=>a.Any(t=>t.S=="#literal" && Device.IsMatch(t.Raw.Trim('"'))))) return false;
+            // Known output and parameter forwarding have already been handled.
+            // A name alone cannot establish what happens to a valid frame.
+            if(hits.Any(h=>h.IsCommand) && PossibleOutput.IsMatch(Words(c.Raw))) {
+                side.UnknownOutput(hits.Where(h=>h.IsCommand).Select(h=>h.Address),anchor.Site.File,anchor.Line);
+                hits.RemoveAll(h=>h.IsCommand);
+                if(hits.Count==0) return true;
+            }
             foreach(var h in hits) side.Add(h.Address,h.Mode,anchor.Site.File,anchor.Line,c.Raw+h.Trace,h.Positioned);
             if(hits.Count>0 && failures.Count>0) side.Partial++;
             for(int j=0;j<failures.Count;j++) side.UnknownCall(failures[j],anchor.Site.File,anchor.Line,"","",j==0);

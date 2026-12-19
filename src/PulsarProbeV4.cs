@@ -51,6 +51,18 @@ internal static partial class PulsarProbe {
         public int UnresolvedPaths,Partial;
         public readonly List<string> EmptyBranches=new List<string>();
         public readonly Dictionary<string,int> Reasons=new Dictionary<string,int>();
+        // A possible log/display call is not an app reference. Keep one
+        // witness per address solely to flag an otherwise unpaired PLC key.
+        public readonly Dictionary<string,string> OutputHints=new Dictionary<string,string>();
+        public void UnknownOutput(IEnumerable<string> addresses,string file,int line) {
+            const string reason="LOG_OR_DISPLAY_UNKNOWN";
+            UnknownCall(reason,file,line,"","");
+            foreach(string key in addresses.Select(Canon)) {
+                if(OutputHints.ContainsKey(key)) continue;
+                if(OutputHints.Count>=MaxFindings) { Limited=true; break; }
+                OutputHints.Add(key,"UNRESOLVED_"+reason+" "+file+":"+line);
+            }
+        }
         public void UnknownCall(string reason,string file,int line,string mode,string hint,bool firstPath=true) {
             // ParseApp visits each invocation position once, even on a shared line.
             if(firstPath) Unresolved++;
@@ -1401,6 +1413,7 @@ internal static partial class PulsarProbe {
     }
     sealed class LadderChecks {
         readonly ILookup<string,Use> mentions,registered,ranges,plcBases,appBases;
+        readonly Dictionary<string,string> outputHints;
         readonly ILookup<string,Use[]> possible;
         readonly string missing;
         public readonly ClassCounts All=new ClassCounts(), Plc=new ClassCounts(), App=new ClassCounts();
@@ -1411,6 +1424,7 @@ internal static partial class PulsarProbe {
             plcBases=ByBase(plc); appBases=ByBase(app);
             mentions=r.Ladder.Uses.Where(u=>u.Kind=="MENTION"&&!u.Indexed).ToLookup(u=>u.Address);
             registered=r.App.Uses.Where(u=>u.Mode=="registered").ToLookup(u=>u.Address);
+            outputHints=r.App.OutputHints;
             var spans=r.Ladder.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start));
             ranges=spans.Where(u=>u.Definite).ToLookup(u=>u.Area);
             possible=r.Ladder.Uses.Where(u=>u.Indexed).Concat(spans.Where(u=>!u.Definite))
@@ -1446,6 +1460,8 @@ internal static partial class PulsarProbe {
                 }
                 if(weak.Count>0) options.Add("NO_DIRECT");
             }
+            bool uncertainOutput=options.Count==0 && la && outputHints.ContainsKey(key);
+            if(uncertainOutput) options.Add("MENTION_CHECK");
             if(options.Count==0) options.Add(la?"LADDER_ONLY":"APP_ONLY");
             string primary=options[0];
             All.Add(primary);
@@ -1470,8 +1486,9 @@ internal static partial class PulsarProbe {
                     Details.AppendLine(missing+" | アプリ担当に、この番地を読む／書く箇所を確認"); break;
                 case "APP_ONLY":
                     Details.AppendLine(missing+" | PLC担当に、この番地の割当と該当ラダーを確認"); break;
-                default: Details.AppendLine(" | 要確認"); break;
+                default: Details.AppendLine(uncertainOutput?" | ログ・画面表示か通信かを確認":" | 要確認"); break;
             }
+            if(uncertainOutput) Details.AppendLine("  APP "+outputHints[key]);
             if(ap) Evidence("APP",app);
             if(la) Evidence("PLC",plc);
             Evidence("PLC base",plcOther);

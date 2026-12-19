@@ -25,7 +25,7 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal,[string]$reason,[switch]$declarationsOnly,[switch]$recursive){
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal,[string]$reason,[switch]$declarationsOnly,[switch]$recursive,[string]$outputLadder){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
@@ -41,9 +41,26 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
         $pairs=Join-Path $lad 'pairs.mnm'
         Add-File $pairs (($addresses | ForEach-Object {"MOV #7 $_"}) -join [Environment]::NewLine)
     }
+    if($outputLadder){
+        $panel=Join-Path $lad 'output.mnm'
+        Add-File $panel "MOV K7 $outputLadder"
+    }
     $hash=(Get-FileHash -LiteralPath $owned.ToArray()).Hash -join ','
     $rows=@(& $exe --ladder $lad --app $app)
     Assert-Result ($LASTEXITCODE -eq 0) 'CLI exit'
+    if($outputLadder){
+        $again=@(& $exe --ladder $lad --app $app)
+        Assert-Result ($LASTEXITCODE -eq 0 -and (($rows -notmatch '^parse_and_report_ms=') -join "|") -ceq (($again -notmatch '^parse_and_report_ms=') -join "|")) 'unstable output'
+        Assert-Result (@($rows -match "^PLC_REF $outputLadder output\.mnm:1 ").Count -eq 1) 'output ladder'
+        Assert-Result (@($rows -match '^CLASS_TOTAL_(PLC|APP)=.*ok=YES').Count -eq 2) 'classification totals'
+        if($outputLadder -eq 'DM1'){
+            Assert-Result ($rows -contains 'MATCH=0; LADDER_ONLY=1; APP_ONLY=0') 'unrelated address'
+        }else{
+            Assert-Result ($rows -contains 'MATCH=0; LADDER_ONLY=0; APP_ONLY=0') 'ambiguous output counted as direct or unpaired'
+            Assert-Result (@($rows -match "^MENTION_CHECK $outputLadder ").Count -eq 1) 'missing output candidate'
+            Assert-Result ($rows -ccontains "  APP UNRESOLVED_LOG_OR_DISPLAY_UNKNOWN node.$($lang):14") 'wrong hint location'
+        }
+    }
     Assert-Result ($hash -ceq ((Get-FileHash -LiteralPath $owned.ToArray()).Hash -join ',')) 'input changed'
     $actual=@(foreach($line in $rows){
         if($line -cmatch '^APP_REF (\S+) node\.(cs|vb):(\d+) \[(read|write) (.*)\]$'){
@@ -73,7 +90,10 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
         Assert-Result (@($rows -cmatch '^APP_REF .*\brecursive\b').Count -eq $r) 'recursive trace'
     }else{Assert-Result ($rows -contains 'PARTIAL=0') 'partial'}
     Assert-Result (@($rows -match '^REGISTERED=0 ').Count -eq 1) 'unexpected registrations'
-    if($paired){
+    if($outputLadder){
+        Remove-Item -LiteralPath $panel
+        [void]$owned.Remove($panel)
+    }elseif($paired){
         $nLadder=$addresses.Count+1
         Assert-Result (@($rows -match "^PLC: candidates=2; parsed=2; refs=$nLadder; unsupported=3; .*skipped=0; cap=NO").Count -eq 1) 'paired ladder totals'
         Assert-Result ($rows -contains "MATCH=$($addresses.Count); LADDER_ONLY=1; APP_ONLY=0") 'paired classification'
@@ -96,11 +116,13 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
     }else{
         Assert-Result (@($rows -match '^PLC: candidates=1; parsed=1; refs=1; unsupported=3; .*skipped=0; cap=NO').Count -eq 1) 'ladder totals'
     }
-    Assert-Result (@($rows -match '^PLC_REF DM481 panel\.MNM:1 ').Count -eq 1) 'mnemonic'
-    $oldCount=if($ordinal){4}else{2}
-    foreach($line in "UNSUPPORTED_EXTENSION_COUNT .old=$oldCount",'UNSUPPORTED_EXTENSION_COUNT (none)=1',
-        'UNSUPPORTED_EXTENSION map.OLD','UNSUPPORTED_EXTENSION two.old','UNSUPPORTED_EXTENSION README'){
-        Assert-Result ($rows -ccontains "PLC $line") $line
+    if(!$outputLadder){
+        Assert-Result (@($rows -match '^PLC_REF DM481 panel\.MNM:1 ').Count -eq 1) 'mnemonic'
+        $oldCount=if($ordinal){4}else{2}
+        foreach($line in "UNSUPPORTED_EXTENSION_COUNT .old=$oldCount",'UNSUPPORTED_EXTENSION_COUNT (none)=1',
+            'UNSUPPORTED_EXTENSION map.OLD','UNSUPPORTED_EXTENSION two.old','UNSUPPORTED_EXTENSION README'){
+            Assert-Result ($rows -ccontains "PLC $line") $line
+        }
     }
     $script:references+=$r
     $script:unknown+=$n
@@ -270,6 +292,46 @@ function Test-FrameChoice {
     Add-Line 'remote.RoundTrip(q);' 'remote.RoundTrip(q)' @('read DM581 x1 conditional','read DM582 x1 conditional')
     Add-Line '}' 'End Sub'
     Invoke-Case
+}
+function Test-OutputCalls([string]$address){
+    Start-Case
+    Add-Line 'void A(){' 'Sub A()'
+    Add-Line 'LogHelper.WriteLog("RD DM701");' 'LogHelper.WriteLog("RD DM711")'
+    Add-Line 'Logger.Instance.Write("RD DM702");' 'Logger.Instance.Write("RD DM712")'
+    Add-Line 'LogManager.GetCurrentClassLogger().Debug("RD DM703");' 'LogManager.GetCurrentClassLogger().Debug("RD DM703")'
+    Add-Line 'Console.Error.WriteLine("RD DM704");' 'Console.Error.WriteLine("RD DM713")'
+    Add-Line 'Log("RD DM705");' 'Log("RD DM705")' '?'
+    Add-Line 'ShowStatus("RD DM706");' 'ShowStatus("RD DM714")' '?'
+    Add-Line 'mainForm.ShowLog("RD DM707");' 'mainForm.ShowLog("RD DM707")' '?'
+    Add-Line 'PrintLog("RD DM708");' 'PrintLog("RD DM708")' '?'
+    Add-Line 'DisplayMessage("RD DM709");' 'DisplayMessage("RD DM709")' '?'
+    Add-Line 'var c="RD DM00715";' 'Dim c="RD DM00715"'
+    Add-Line 'statusLabel.SetText(c);' 'statusLabel.SetText(c)'
+    Add-Line 'WarnUser(c);' 'WarnUser(c)' '?'
+    Add-Line 'Console.Out.WriteLine(c);' 'Console.Out.WriteLine(c)'
+    Add-Line 'logWriter2.WriteLine(c);' 'logWriter2.WriteLine(c)'
+    Add-Line 'plc.ReadLog("RD DM720");' 'plc.ReadLog("RD DM720")' '?'
+    Add-Line 'ShowStatus("ready");' 'ShowStatus("ready")'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -outputLadder $address -reason LOG_OR_DISPLAY_UNKNOWN
+}
+function Test-OutputBodies {
+    Start-Case
+    Add-Line 'void ShowStatus(string s){ lblStatus.Text=s; }' 'Sub ShowStatus(s As String) : lblStatus.Text=s : End Sub'
+    Add-Line 'void Echo(string s){ Logger.Instance.Write(s); }' 'Sub Echo(s As String) : Logger.Instance.Write(s) : End Sub'
+    Add-Line 'void Save(string s){ File.AppendAllText(path,s); }' 'Sub Save(s As String) : File.AppendAllText(path,s) : End Sub'
+    Add-Line 'void SendLog(string s){ line.Send(s); }' 'Sub SendLog(s As String) : line.Send(s) : End Sub'
+    Add-Line 'void ShowStatus(string s,int level){ Logger.Instance.Write(s); line.Send(s); }' 'Sub ShowStatus(s As String,level As Integer) : Logger.Instance.Write(s) : line.Send(s) : End Sub'
+    Add-Line 'void A(){' 'Sub A()'
+    Add-Line 'ShowStatus("RD DM731");' 'ShowStatus("RD DM731")'
+    Add-Line 'Echo("RD DM732");' 'Echo("RD DM732")'
+    Add-Line 'Save("RD DM733");' 'Save("RD DM733")'
+    Add-Line 'SendLog("RD DM734");' 'SendLog("RD DM734")' 'read DM734 x1'
+    Add-Line 'ShowStatus("RD DM735",1);' 'ShowStatus("RD DM735",1)' 'read DM735 x1'
+    Add-Line 'DisplayMessage("RD DM735");' 'displaymessage("RD DM735")' '?'
+    Add-Line 'GetChannel(logger).Send("RD DM736");' 'GetChannel(logger).Send("RD DM736")' 'read DM736 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired -reason LOG_OR_DISPLAY_UNKNOWN
 }
 function Test-ReceiverWords {
     Start-Case
@@ -1136,6 +1198,11 @@ function Test-Unknown {
 }
 try {
     foreach($dir in $root,$lad,$app){[void](New-Item -ItemType Directory -Path $dir)}
+    foreach($lang in 'cs','vb'){
+        $cs=$lang -eq 'cs'
+        Test-OutputCalls DM1
+        Test-OutputCalls DM715
+    }
     Add-File (Join-Path $lad 'panel.MNM') "MOV #7 DM00481`nEND"
     foreach($name in 'map.OLD','two.old','README'){Add-File (Join-Path $lad $name) 'MOV #7 DM999'}
     foreach($lang in 'cs','vb'){
@@ -1194,6 +1261,7 @@ try {
         Test-BackJump
         Test-FrameChoice
         Test-ReceiverWords
+        Test-OutputBodies
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"
