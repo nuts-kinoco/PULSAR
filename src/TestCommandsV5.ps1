@@ -25,7 +25,7 @@ function Add-Line([string]$c,[string]$v,[string[]]$expected=@()){
     $code.Add($(if($cs){$c}else{$v}))
     foreach($row in $expected){$want.Add("$($code.Count) $row")}
 }
-function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal,[string]$reason){
+function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[switch]$ordinal,[string]$reason,[switch]$declarationsOnly){
     Add-Line '}' 'End Class'
     $script:runs++
     $file=Join-Path $app "node.$lang"
@@ -63,7 +63,9 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
     }
     $n=@($want -match ' \?$').Count
     $r=$want.Count-$n
-    Assert-Result (@($rows -match "^APP: .*refs=$r; unsupported=0; unresolved=$n; .*skipped=0; cap=NO").Count -eq 1) 'application totals'
+    $unsupported=[int]$declarationsOnly.IsPresent
+    if($declarationsOnly){Assert-Result ($rows -ccontains "APP NO_KNOWN_APP_CALLS relay.$lang") 'declaration file'}
+    Assert-Result (@($rows -match "^APP: .*refs=$r; unsupported=$unsupported; unresolved=$n; .*skipped=0; cap=NO").Count -eq 1) 'application totals'
     Assert-Result ($rows -contains "UNRESOLVED_PATHS=$n") 'unresolved count'
     if($reason){Assert-Result ($rows -ccontains "UNRESOLVED_$reason=$n") "$reason count $($rows -match '^UNRESOLVED_')"}
     Assert-Result ($rows -contains 'PARTIAL=0') 'partial'
@@ -110,6 +112,222 @@ function Invoke-Case([string[]]$other=@(),[int]$viaFields=0,[switch]$paired,[swi
         [void]$owned.Remove($aux)
     }
 }
+function Test-StreamOrigins {
+    Start-Case
+    Add-Line 'void SendAll(Stream incoming, string path) {' 'Sub SendAll(incoming As Stream, path As String)'
+    Add-Line 'var pen = new StreamWriter(client.GetStream());' 'Dim pen As New StreamWriter(client.GetStream())'
+    Add-Line 'pen.WriteLine("RD DM8101");' 'pen.WriteLine("RD DM8101")' 'read DM8101 x1'
+    Add-Line 'StreamWriter writer = new StreamWriter(client.GetStream()) { AutoFlush=true };' 'Dim writer As New StreamWriter(client.GetStream()) With {.AutoFlush=True}'
+    Add-Line 'writer.Write("RD DM8102\r");' 'writer.Write("RD DM8102" & vbCr)' 'read DM8102 x1'
+    Add-Line 'using(var tx=new StreamWriter(client.GetStream())) {' 'Using tx As New StreamWriter(client.GetStream())'
+    Add-Line 'tx.WriteLine("WR EM8103 1");' 'tx.WriteLine("WR EM8103 1")' 'write EM8103 x1 conditional'
+    Add-Line '}' 'End Using'
+    Add-Line 'Stream link=client.GetStream();' 'Dim link As Stream=client.GetStream()'
+    Add-Line 'var wire=new StreamWriter(link);' 'Dim wire=New StreamWriter(link)'
+    Add-Line 'wire.WriteLine("RD DM8104");' 'wire.WriteLine("RD DM8104")' 'read DM8104 x1'
+    Add-Line 'var wrap=new StreamWriter(incoming);' 'Dim wrap=New StreamWriter(incoming)'
+    Add-Line 'wrap.WriteLine("RD DM8105");' 'wrap.WriteLine("RD DM8105")' 'read DM8105 x1'
+    Add-Line 'var secure=new StreamWriter(new SslStream(incoming));' 'Dim secure=New StreamWriter(New SslStream(incoming))'
+    Add-Line 'secure.WriteLine("RD DM8106");' 'secure.WriteLine("RD DM8106")' 'read DM8106 x1'
+    Add-Line 'var serial=new StreamWriter(port.BaseStream);' 'Dim serial=New StreamWriter(port.BaseStream)'
+    Add-Line 'serial.WriteLine("RD DM8107");' 'serial.WriteLine("RD DM8107")' 'read DM8107 x1'
+    Add-Line 'var disk=File.Create(path);' 'Dim disk=File.Create(path)'
+    Add-Line 'var local=new StreamWriter(disk);' 'Dim local=New StreamWriter(disk)'
+    Add-Line 'local.WriteLine("RD DM8110");' 'local.WriteLine("RD DM8110")'
+    Add-Line 'var save=new StreamWriter(path);' 'Dim save As New StreamWriter(path)'
+    Add-Line 'save.Write("RD DM8111");' 'save.Write("RD DM8111")'
+    Add-Line 'var cache=new MemoryStream();' 'Dim cache As New MemoryStream()'
+    Add-Line 'var cached=new StreamWriter(cache);' 'Dim cached=New StreamWriter(cache)'
+    Add-Line 'cached.WriteLine("RD DM8112");' 'cached.WriteLine("RD DM8112")'
+    Add-Line 'using(var tmp=new StreamWriter(File.OpenWrite(path))) {' 'Using tmp=New StreamWriter(File.OpenWrite(path))'
+    Add-Line 'tmp.WriteLine("RD DM8113");' 'tmp.WriteLine("RD DM8113")'
+    Add-Line '}' 'End Using'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-ReceiverScope([bool]$reverse){
+    Start-Case
+    Add-Line 'void Run(string path) {' 'Sub Run(path As String)'
+    Add-Line 'var peer=new HostLink("example");' 'Dim peer As New HostLink("example")'
+    foreach($disk in $reverse,(!$reverse)){
+        if($disk){
+            Add-Line 'if (Config.Trace) {' 'If Config.Trace Then'
+            Add-Line 'var item=File.CreateText(path);' 'Dim item=File.CreateText(path)'
+            Add-Line 'item.WriteLine("RD DM8120");' 'item.WriteLine("RD DM8120")'
+            Add-Line '}' 'End If'
+        }else{
+            Add-Line 'for(int i=0;i<1;i++) {' 'For i As Integer=0 To 0'
+            Add-Line 'var item=peer;' 'Dim item=peer'
+            Add-Line 'item.WriteLine("RD DM8121");' 'item.WriteLine("RD DM8121")' 'read DM8121 x1'
+            Add-Line '}' 'Next'
+        }
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-RecursiveCalls {
+    Start-Case
+    Add-Line 'int Sample(DeviceType a,int p,bool retry) {' 'Function Sample(a As DeviceType,p As Integer,retry As Boolean) As Integer'
+    Add-Line 'if(retry) return Sample(a,0,false);' 'If retry Then Return Sample(a,0,False)' 'read EM0'
+    Add-Line 'return rack.ReadDevice(a,p);' 'Return rack.ReadDevice(a,p)'
+    Add-Line '}' 'End Function'
+    Add-Line 'void Relay(string frame,bool first) {' 'Sub Relay(frame As String, first As Boolean)'
+    Add-Line 'if(first) Relay("RD DM8131",false);' 'If first Then Relay("RD DM8131",False)' 'read DM8131 x1'
+    Add-Line 'wire.Send(frame);' 'wire.Send(frame)'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'Sample(DeviceType.EM,8132,true);' 'Sample(DeviceType.EM,8132,True)' 'read EM8132'
+    Add-Line 'Relay("RD DM8133",true);' 'Relay("RD DM8133",True)' 'read DM8133 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-VariableCommands {
+    Start-Case
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'var cmd=$"RD DM{Config.Offset}";' 'Dim cmd=$"RD DM{Config.Offset}"'
+    Add-Line 'bus.SendAndReceive(cmd);' 'bus.SendAndReceive(cmd)' '?'
+    Add-Line 'wire.Send(cmd);' 'wire.Send(cmd)' '?'
+    Add-Line 'string req="RD EM"+Settings.Pos;' 'Dim req As String="RD EM" & Settings.Pos'
+    Add-Line 'bus.CustomPoll(req);' 'bus.CustomPoll(req)' '?'
+    Add-Line 'string other="RD EM8141";' 'Dim other As String="RD EM8141"'
+    Add-Line 'bus.Ask(other);' 'bus.Ask(other)' 'read EM8141 x1'
+    Add-Line 'history.Add(cmd);' 'history.Add(cmd)'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -reason COMMAND_ADDRESS
+}
+function Test-NestedExit {
+    Start-Case
+    Add-Line 'void Run(bool busy,bool skip,bool halt) {' 'Sub Run(busy As Boolean,skip As Boolean,halt As Boolean)'
+    Add-Line 'var cmd="RD DM7";' 'Dim cmd="RD DM7"'
+    foreach($jump in 'loop','exit','return','throw','local'){
+        Add-Line 'cmd="RD DM7";' 'cmd="RD DM7"'
+        Add-Line 'while(busy) {' 'While busy'
+        Add-Line 'if(skip) cmd+="5";' 'If skip Then cmd &= "5"'
+        Add-Line 'for(int n=0;n<2;n++) {' 'For n As Integer=0 To 1'
+        switch($jump){
+            'loop' {Add-Line 'if(halt) goto tail;' 'If halt Then Continue While'}
+            'exit' {Add-Line 'if(halt) goto finish;' 'If halt Then Exit While'}
+            'return' {Add-Line 'if(halt) return;' 'If halt Then Return'}
+            'throw' {Add-Line 'if(halt) throw new Exception();' 'If halt Then Throw New Exception()'}
+            'local' {Add-Line 'if(halt) break;' 'If halt Then Exit For'}
+        }
+        Add-Line '}' 'Next'
+        $expect=if($jump -eq 'local'){@('read DM7 x1 conditional','read DM75 x1 conditional')}else{'?'}
+        Add-Line 'wire.Send(cmd);' 'wire.Send(cmd)' $expect
+        Add-Line 'cmd="RD DM7";' 'cmd="RD DM7"'
+        if($cs -and $jump -eq 'loop'){Add-Line 'tail: ;' ''}
+        Add-Line '}' 'End While'
+        if($cs -and $jump -eq 'exit'){Add-Line 'finish: ;' ''}
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case -reason LOOP_VALUE_UNKNOWN
+}
+function Test-CatchValue {
+    Start-Case
+    Add-Line 'void Run(bool active) {' 'Sub Run(active As Boolean)'
+    Add-Line 'var q="RD EM8";' 'Dim q="RD EM8"'
+    foreach($form in 'call','throw','loop'){
+        Add-Line 'q="RD EM8";' 'q="RD EM8"'
+        if($form -eq 'loop'){Add-Line 'while(active) {' 'While active'}
+        Add-Line 'try {' 'Try'
+        Add-Line 'q+="6";' 'q &= "6"'
+        if($form -eq 'throw'){Add-Line 'if(active) throw new Exception();' 'If active Then Throw New Exception()'}
+        else{Add-Line 'Inspect();' 'Inspect()'}
+        Add-Line 'q="RD EM8";' 'q="RD EM8"'
+        Add-Line '} catch {}' 'Catch : End Try'
+        $expected=if($form -eq 'loop'){'?'}else{@('read EM8 x1 conditional','read EM86 x1 conditional')}
+        Add-Line 'wire.Send(q);' 'wire.Send(q)' $expected
+        if($form -eq 'loop'){Add-Line '}' 'End While'}
+    }
+    Add-Line '}' 'End Sub'
+    Invoke-Case -reason LOOP_VALUE_UNKNOWN
+}
+function Test-DisplayAndAssertions {
+    Start-Case
+    Add-Line 'void Run(string response) {' 'Sub Run(response As String)'
+    foreach($expr in 'Assert.AreEqual("RD EM8201",response)','Assert.Equal("RD EM8202",response)',
+        'Assert.That("RD EM8203")','history.AddLast("RD DM8204")','history.AddFirst("RD DM8205")',
+        'cache.TryAdd("RD DM8206",1)','MsgBox("RD DM8207")','toolTip.SetToolTip(btn,"RD DM8208")',
+        'MessageBox.Show("RD DM8209")','ShowMessage("RD DM8210")','label.Text="RD DM8211"','Debug.Assert("RD DM8212")'){
+        Add-Line ($expr+';') $expr
+    }
+    Add-Line 'map.TryGetValue("RD DM8213",out var x);' 'map.TryGetValue("RD DM8213",x)'
+    Add-Line 'int.TryParse("RD DM8214",out var y);' 'Integer.TryParse("RD DM8214",y)'
+    Add-Line 'queue.Enqueue("RD DM8215");' 'queue.Enqueue("RD DM8215")' 'read DM8215 x1'
+    Add-Line 'queue.Push("RD DM8216");' 'queue.Push("RD DM8216")' 'read DM8216 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-SharedOutputs([switch]$split) {
+    Start-Case
+    $code.Clear()
+    Add-Line 'class Parent {' 'Class Parent'
+    Add-Line 'protected StreamWriter pen=new StreamWriter("a.txt");' 'Protected pen As New StreamWriter("a.txt")'
+    Add-Line '}' 'End Class'
+    Add-Line 'static class Vault {' 'Module Vault'
+    Add-Line 'public static StreamWriter sink=File.CreateText("b.txt");' 'Public sink As StreamWriter=File.CreateText("b.txt")'
+    Add-Line 'public static StreamWriter net {get;set;} = new StreamWriter(client.GetStream());' 'Public Property net As StreamWriter=New StreamWriter(client.GetStream())'
+    Add-Line 'public static StreamWriter disk {get;set;} = File.AppendText("c.txt");' 'Public Property disk As StreamWriter=File.AppendText("c.txt")'
+    Add-Line 'public static StreamWriter copy { get { return sink; } }' 'Public ReadOnly Property copy As StreamWriter'
+    if(!$cs){
+        Add-Line '' 'Get'
+        Add-Line '' 'Return sink'
+        Add-Line '' 'End Get'
+        Add-Line '' 'End Property'
+    }
+    Add-Line 'public static StreamWriter unknown;' 'Public unknown As StreamWriter'
+    Add-Line '}' 'End Module'
+    if($split){$members=$code.ToArray();$code.Clear()}
+    Add-Line 'class Node : Parent {' 'Class Node'
+    if(!$cs){Add-Line '' 'Inherits Parent'}
+    Add-Line 'static StreamWriter local=File.AppendText("d.txt");' 'Private Shared local As StreamWriter=File.AppendText("d.txt")'
+    Add-Line 'void Run() {' 'Sub Run()'
+    Add-Line 'pen.WriteLine("RD DM8220");' 'pen.WriteLine("RD DM8220")'
+    Add-Line 'Vault.sink.WriteLine("RD DM8221");' 'Vault.sink.WriteLine("RD DM8221")'
+    if(!$cs){Add-Line '' 'sink.WriteLine("RD DM8222")'}
+    Add-Line 'Node.local.Write("RD DM8223");' 'Node.local.Write("RD DM8223")'
+    Add-Line 'var syn=TextWriter.Synchronized(local);' 'Dim syn=TextWriter.Synchronized(local)'
+    Add-Line 'syn.WriteLine("RD DM8224");' 'syn.WriteLine("RD DM8224")'
+    Add-Line 'Vault.disk.Write("RD DM8225");' 'Vault.disk.Write("RD DM8225")'
+    Add-Line 'Vault.net.WriteLine("RD DM8226");' 'Vault.net.WriteLine("RD DM8226")' 'read DM8226 x1'
+    Add-Line 'var live=TextWriter.Synchronized(Vault.net);' 'Dim live=TextWriter.Synchronized(Vault.net)'
+    Add-Line 'live.WriteLine("RD DM8227");' 'live.WriteLine("RD DM8227")' 'read DM8227 x1'
+    Add-Line 'Vault.copy.WriteLine("RD DM8228");' 'Vault.copy.WriteLine("RD DM8228")'
+    Add-Line 'Vault.unknown.WriteLine("RD DM8229");' 'Vault.unknown.WriteLine("RD DM8229")' 'read DM8229 x1'
+    Add-Line '}' 'End Sub'
+    if($split){Invoke-Case $members -declarationsOnly}else{Invoke-Case}
+}
+function Test-OneLine {
+    Start-Case
+    Add-Line 'void A(){ rack.ReadDevice(DeviceType.FM,8231); }' 'Sub A() : rack.ReadDevice(DeviceType.FM,8231) : End Sub' 'read FM8231'
+    Add-Line 'int B(){ return rack.ReadDevice(DeviceType.EM,8232); }' 'Function B() As Integer : Return rack.ReadDevice(DeviceType.EM,8232) : End Function' 'read EM8232'
+    Add-Line 'void C(){ wire.Send("RD DM8233"); }' 'Sub C() : wire.Send("RD DM8233") : End Sub' 'read DM8233 x1'
+    Invoke-Case
+}
+function Test-CustomRelay {
+    Start-Case
+    Add-Line 'string QueryNode(string msg){' 'Function QueryNode(msg As String) As String'
+    Add-Line 'return plc.SendAndReceive(msg);' 'Return plc.SendAndReceive(msg)'
+    Add-Line '}' 'End Function'
+    Add-Line 'void Run(){' 'Sub Run()'
+    Add-Line 'QueryNode("RD EM8241");' 'QueryNode("RD EM8241")' 'read EM8241 x1'
+    Add-Line 'QueryNode("WR FM8242 5");' 'QueryNode("WR FM8242 5")' 'write FM8242 x1'
+    Add-Line 'QueryNode(Pick());' 'QueryNode(Pick())' '?'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
+function Test-Predicates {
+    Start-Case
+    Add-Line 'void Run(string response){' 'Sub Run(response As String)'
+    foreach($expr in 'Regex.IsMatch(response,"RD DM8251")','Regex.Match(response,"RD DM8252")','Regex.Replace(response,"RD DM8253","")'){
+        Add-Line ($expr+';') $expr
+    }
+    Add-Line 'list.Exists(t=>t=="RD DM8254");' 'list.Exists(Function(t) t="RD DM8254")'
+    Add-Line 'list.Any(t=>t.Equals("RD DM8255"));' 'list.Any(Function(t) t.Equals("RD DM8255"))'
+    Add-Line 'wire.Send("RD DM8256");' 'wire.Send("RD DM8256")' 'read DM8256 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case
+}
 function Test-CustomCommands {
     Start-Case
     Add-Line 'void Run(int n) {' 'Sub Run(n As Integer)'
@@ -145,7 +363,10 @@ function Test-OutputTypes {
         Add-Line ($expr+';') $expr
     }
     Add-Line 'dst.Write("RD EM7302");' 'dst.Write("RD EM7302")'
-    Add-Line 'data.Write("RD EM7303");' 'data.Write("RD EM7303")'
+    # An unbound Stream can be a connection. A known file is still excluded.
+    Add-Line 'data.Write("RD EM7303");' 'data.Write("RD EM7303")' 'read EM7303 x1'
+    Add-Line 'Stream saved=File.OpenWrite("copy2.bin");' 'Dim saved As Stream=File.OpenWrite("copy2.bin")'
+    Add-Line 'saved.Write("RD EM7303");' 'saved.Write("RD EM7303")'
     Add-Line 'this.field.Write("RD EM7304");' 'Me.field.Write("RD EM7304")'
     foreach($open in 'File.CreateText("a.txt")','System.IO.File.AppendText("b.txt")','new StreamWriter("c.txt")'){
         Add-Line "using (var w = $open) {" "Using w = $open"
@@ -776,6 +997,19 @@ try {
         Test-DeviceChain 3 -cycle
         Test-DeviceExpressions
         Test-SkippedReset
+        Test-StreamOrigins
+        Test-ReceiverScope $false
+        Test-ReceiverScope $true
+        Test-RecursiveCalls
+        Test-VariableCommands
+        Test-NestedExit
+        Test-CatchValue
+        Test-DisplayAndAssertions
+        Test-SharedOutputs
+        Test-SharedOutputs -split
+        Test-OneLine
+        Test-CustomRelay
+        Test-Predicates
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

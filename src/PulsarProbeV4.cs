@@ -523,7 +523,7 @@ internal static partial class PulsarProbe {
 
     static readonly Regex VbContainer=Rx(@"^\s*(?:(?:Public|Private|Friend|Protected|Partial|NotInheritable|MustInherit)\s+)*(Namespace|Module|Class|Structure|Enum)\s+([A-Z_]\w*(?:\.[A-Z_]\w*)*)\b");
     static readonly Regex VbContainerEnd=Rx(@"^\s*End\s+(Namespace|Module|Class|Structure|Enum)\b");
-    static readonly Regex VbMethod=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|Overloads|Overrides|Async|Iterator|Partial|Default)\s+)*(Sub|Function|Property)\s+([A-Z_]\w*)\b");
+    static readonly Regex VbMethod=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|Overloads|Overrides|Async|Iterator|Partial|Default|ReadOnly|WriteOnly)\s+)*(Sub|Function|Property)\s+([A-Z_]\w*)\b");
     static readonly Regex VbMethodEnd=Rx(@"^\s*End\s+(Sub|Function|Property)\b");
     static readonly Regex VbConst=Rx(@"^\s*((?:(?:Public|Private|Protected|Friend|Shadows)\s+)*)Const\s+([A-Z_]\w*)(?:\s+As\s+[A-Z_]\w*(?:\.[A-Z_]\w*)*)?\s*=\s*(.+)$");
     static readonly Regex VbVar=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|ReadOnly|Shadows)\s+)*(?:Dim|Static)\s+([A-Z_]\w*)\b");
