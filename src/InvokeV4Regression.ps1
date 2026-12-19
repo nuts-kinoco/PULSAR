@@ -2,7 +2,8 @@
 $ErrorActionPreference='Stop'
 $src=$PSScriptRoot
 # Run the original V4 fixtures unchanged, adapting only the V5 classification contract.
-$code=[IO.File]::ReadAllText((Join-Path $src 'TestProbeV4.ps1')).Replace('$PSScriptRoot','$src').Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.2-probe')
+$code=[IO.File]::ReadAllText((Join-Path $src 'TestProbeV4.ps1')).Replace('$PSScriptRoot','$src').Replace('PulsarProbeV4.exe','PulsarProbeV5.exe').Replace('0.4.1-probe','0.5.3-probe')
+$code=$code.Replace('$root=Join-Path $out ', '$root=Join-Path ([IO.Path]::GetTempPath()) ')
 $code=$code.Replace('^MATCH=3; LADDER_ONLY=8; APP_ONLY=1$','^MATCH=3; LADDER_ONLY=7; APP_ONLY=0$')
 $baseChecks=@'
 Assert-Report '^TYPE_CHECK=1; BASE_CHECK=2$'

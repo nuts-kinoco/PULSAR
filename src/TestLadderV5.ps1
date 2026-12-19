@@ -6,7 +6,7 @@ $OutputEncoding=$utf8
 $out=Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\out')
 if($out.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'OUT_LINK'}
 $exe=Join-Path $out.FullName 'PulsarProbeV5.exe'
-$root=Join-Path $out.FullName ('test-ladder-'+[Guid]::NewGuid().ToString('N'))
+$root=Join-Path ([IO.Path]::GetTempPath()) ('test-ladder-'+[Guid]::NewGuid().ToString('N'))
 $lad=Join-Path $root 'plc'
 $app=Join-Path $root 'app'
 $plcFile=Join-Path $lad 'mock.mnemonic'
@@ -105,7 +105,7 @@ try {
         [void](New-Item -ItemType Directory -Path $d)
         $owned.Add($d)
     }
-    Assert-Ladder ((& $exe --version) -ceq '0.5.2-probe') 'version'
+    Assert-Ladder ((& $exe --version) -ceq '0.5.3-probe') 'version'
     foreach($op in 'LD','LDB','AND','ANB','OR','ORB','LDP','LDF','ANP','ANF','ORP','ORF','LDPB','LDFB','ANPB','ANFB','ORPB','ORFB'){
         Add-Case "$op B00a" 'PLC_REF BA read bit'
     }

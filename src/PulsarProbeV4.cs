@@ -9,7 +9,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 internal static partial class PulsarProbe {
-    const string Version = "0.5.2-probe";
+    const string Version = "0.5.3-probe";
     const int MaxFiles = 1200, MaxDirs = 3500, MaxFindings = 12000;
     const long MaxBytes = 4194304L, MaxTotal = 67108864L;
     static readonly HashSet<string> Ignored = new HashSet<string>(new [] {
@@ -43,19 +43,36 @@ internal static partial class PulsarProbe {
         public int Headers, Structures;
         public readonly List<Use> Uses = new List<Use>();
         public readonly List<string> Notices = new List<string>();
+        public readonly List<string> UnresolvedSites = new List<string>();
+        public readonly List<string> UnsupportedFiles = new List<string>();
         public int Candidates, Parsed, Unsupported, Unresolved, Unknown, Skipped, IgnoredDirs, Dirs;
         public long Bytes;
         public bool Limited;
         public int UnresolvedPaths,Partial;
         public readonly List<string> EmptyBranches=new List<string>();
         public readonly Dictionary<string,int> Reasons=new Dictionary<string,int>();
+        // A possible log/display call is not an app reference. Keep one
+        // witness per address solely to flag an otherwise unpaired PLC key.
+        public readonly Dictionary<string,string> OutputHints=new Dictionary<string,string>();
+        public void UnknownOutput(IEnumerable<string> addresses,string file,int line) {
+            const string reason="LOG_OR_DISPLAY_UNKNOWN";
+            UnknownCall(reason,file,line,"","");
+            foreach(string key in addresses.Select(Canon)) {
+                if(OutputHints.ContainsKey(key)) continue;
+                if(OutputHints.Count>=MaxFindings) { Limited=true; break; }
+                OutputHints.Add(key,"UNRESOLVED_"+reason+" "+file+":"+line);
+            }
+        }
         public void UnknownCall(string reason,string file,int line,string mode,string hint,bool firstPath=true) {
             // ParseApp visits each invocation position once, even on a shared line.
             if(firstPath) Unresolved++;
             UnresolvedPaths++;
             if(!Reasons.ContainsKey(reason)) Reasons[reason]=0;
             Reasons[reason]++;
-            if(firstPath) Notice("UNRESOLVED_"+reason,file,line);
+            if(firstPath) {
+                if(UnresolvedSites.Count<MaxFindings) UnresolvedSites.Add("UNRESOLVED_"+reason+" "+file+":"+line);
+                else Limited=true;
+            }
             if(hint.Length!=0 || mode=="registered") Notice("CALL_DETAIL",file+":"+line+" "+mode+hint,0);
         }
         public void Notice(string status, string name, int line) {
@@ -134,10 +151,13 @@ internal static partial class PulsarProbe {
                 }
                 foreach(string file in Directory.EnumerateFiles(d)) {
                     string ext=Path.GetExtension(file).ToLowerInvariant();
-                    bool target=plc ? ext==".txt" || ext==".mnemonic" : ext==".vb" || ext==".cs";
+                    bool target=plc ? ext==".txt" || ext==".mnemonic" || ext==".mnm" : ext==".vb" || ext==".cs";
                     if(!target) {
-                        if(plc && (ext==".kv" || ext==".kpr" || ext==".lad" || ext==".kvproj"))
-                            { s.Unsupported++; s.Notice("UNSUPPORTED_EXTENSION",Relative(root,file),0); }
+                        if(plc) {
+                            s.Unsupported++;
+                            if(s.UnsupportedFiles.Count<MaxFindings) s.UnsupportedFiles.Add(Relative(root,file));
+                            else s.Limited=true;
+                        }
                         continue;
                     }
                     if(s.Candidates>=MaxFiles || s.Uses.Count>=MaxFindings) { s.Limited=true; break; }
@@ -515,13 +535,13 @@ internal static partial class PulsarProbe {
 
     static readonly Regex VbContainer=Rx(@"^\s*(?:(?:Public|Private|Friend|Protected|Partial|NotInheritable|MustInherit)\s+)*(Namespace|Module|Class|Structure|Enum)\s+([A-Z_]\w*(?:\.[A-Z_]\w*)*)\b");
     static readonly Regex VbContainerEnd=Rx(@"^\s*End\s+(Namespace|Module|Class|Structure|Enum)\b");
-    static readonly Regex VbMethod=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|Overloads|Overrides|Async|Iterator|Partial|Default)\s+)*(Sub|Function|Property)\s+([A-Z_]\w*)\b");
+    static readonly Regex VbMethod=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|Overloads|Overrides|Async|Iterator|Partial|Default|ReadOnly|WriteOnly)\s+)*(Sub|Function|Property)\s+([A-Z_]\w*)\b");
     static readonly Regex VbMethodEnd=Rx(@"^\s*End\s+(Sub|Function|Property)\b");
     static readonly Regex VbConst=Rx(@"^\s*((?:(?:Public|Private|Protected|Friend|Shadows)\s+)*)Const\s+([A-Z_]\w*)(?:\s+As\s+[A-Z_]\w*(?:\.[A-Z_]\w*)*)?\s*=\s*(.+)$");
     static readonly Regex VbVar=Rx(@"^\s*(?:(?:Public|Private|Protected|Friend|Shared|ReadOnly|Shadows)\s+)*(?:Dim|Static)\s+([A-Z_]\w*)\b");
     static readonly Regex ParamName=Rx(@"\b([A-Z_]\w*)\s+As\s+[A-Z_]\w*");
     // The qualified source spelling does not prove that the library or PLC is present.
-    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV7K_(DM|EM|B|W)$");
+    static readonly Regex KeyenceDeviceMember=Rx(@"^(?:Global\.)?DATABUILDERAXLib(?:LB)?\.DBPlcDevice\.DKV[A-Z0-9]+_(DM|EM|FM|ZF|MR|LR|CR|CM|R|B|W|T|C|TM)$");
     static readonly Regex KnownKind=Rx(@"^(?:DM|EM|FM|ZF|W|B|R|MR|LR|CR|T|C|Z|D|M|X|Y)$");
     static readonly Regex Enumish=Rx(@"(?:Device|DevType|Memory|Area|PLC|KV|Register)");
     static readonly Regex VbMember=Rx(@"^\s*([A-Z_]\w*)\s*(?:=\s*([A-Z_]\w*|\d+))?\s*$");
@@ -1215,7 +1235,7 @@ internal static partial class PulsarProbe {
                 Require(!qualified || provider && args.Count(x=>KeyenceDeviceMember.IsMatch(Qualified(x)))==1,"UNSUPPORTED_ARGUMENTS");
                 Require(!TextApi.IsMatch(name) || provider,"DEVICE_UNKNOWN");
                 Require(mode!="registered" || provider,"DEVICE_UNKNOWN");
-                if(kind==null && args.Count>1 && args[0].IndexOf("DKV7K_",StringComparison.OrdinalIgnoreCase)>=0) throw new Unknown("DEVICE_UNKNOWN");
+                if(kind==null && args.Count>1 && Regex.IsMatch(args[0],@"\bDKV[A-Za-z0-9]+_",RegexOptions.IgnoreCase)) throw new Unknown("DEVICE_UNKNOWN");
                 var reference=TableRef.Match(expr);
                 List<Evidence> rows;
                 try {
@@ -1393,6 +1413,7 @@ internal static partial class PulsarProbe {
     }
     sealed class LadderChecks {
         readonly ILookup<string,Use> mentions,registered,ranges,plcBases,appBases;
+        readonly Dictionary<string,string> outputHints;
         readonly ILookup<string,Use[]> possible;
         readonly string missing;
         public readonly ClassCounts All=new ClassCounts(), Plc=new ClassCounts(), App=new ClassCounts();
@@ -1403,6 +1424,7 @@ internal static partial class PulsarProbe {
             plcBases=ByBase(plc); appBases=ByBase(app);
             mentions=r.Ladder.Uses.Where(u=>u.Kind=="MENTION"&&!u.Indexed).ToLookup(u=>u.Address);
             registered=r.App.Uses.Where(u=>u.Mode=="registered").ToLookup(u=>u.Address);
+            outputHints=r.App.OutputHints;
             var spans=r.Ladder.Uses.Where(u=>u.Kind=="RANGE" || (u.Width=="string"&&!u.Indexed && u.Last>u.Start));
             ranges=spans.Where(u=>u.Definite).ToLookup(u=>u.Area);
             possible=r.Ladder.Uses.Where(u=>u.Indexed).Concat(spans.Where(u=>!u.Definite))
@@ -1438,6 +1460,8 @@ internal static partial class PulsarProbe {
                 }
                 if(weak.Count>0) options.Add("NO_DIRECT");
             }
+            bool uncertainOutput=options.Count==0 && la && outputHints.ContainsKey(key);
+            if(uncertainOutput) options.Add("MENTION_CHECK");
             if(options.Count==0) options.Add(la?"LADDER_ONLY":"APP_ONLY");
             string primary=options[0];
             All.Add(primary);
@@ -1462,8 +1486,9 @@ internal static partial class PulsarProbe {
                     Details.AppendLine(missing+" | アプリ担当に、この番地を読む／書く箇所を確認"); break;
                 case "APP_ONLY":
                     Details.AppendLine(missing+" | PLC担当に、この番地の割当と該当ラダーを確認"); break;
-                default: Details.AppendLine(" | 要確認"); break;
+                default: Details.AppendLine(uncertainOutput?" | ログ・画面表示か通信かを確認":" | 要確認"); break;
             }
+            if(uncertainOutput) Details.AppendLine("  APP "+outputHints[key]);
             if(ap) Evidence("APP",app);
             if(la) Evidence("PLC",plc);
             Evidence("PLC base",plcOther);
@@ -1534,7 +1559,7 @@ internal static partial class PulsarProbe {
         outp.AppendLine("REGISTERED="+r.App.Uses.Count(u=>u.Mode=="registered")+" (方向未確認・照合対象外)");
         outp.AppendLine("UNRESOLVED_PATHS="+r.App.UnresolvedPaths);
         outp.AppendLine("PARTIAL="+r.App.Partial);
-        foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
+        foreach(var pair in r.App.Reasons.OrderBy(p=>p.Key,StringComparer.Ordinal)) outp.AppendLine("UNRESOLVED_"+pair.Key+"="+pair.Value);
         if(a.Count==0 || b.Count==0) {
             outp.AppendLine("両側で比較できる証拠が不足しています。");
             if(a.Count==0) outp.AppendLine("PLC担当への質問：テキスト形式のニーモニック出力と番地の根拠行はどれですか？");
@@ -1546,6 +1571,11 @@ internal static partial class PulsarProbe {
         foreach(var u in r.Ladder.Uses) outp.AppendLine(u.Kind+" "+u.Address+" "+u.Anchor());
         outp.Append(ambiguous);
         foreach(string empty in r.App.EmptyBranches) outp.AppendLine(empty);
+        foreach(var group in r.Ladder.UnsupportedFiles.GroupBy(f=>Path.GetExtension(f).ToLowerInvariant()).OrderBy(g=>g.Key,StringComparer.Ordinal)) {
+            outp.AppendLine("PLC UNSUPPORTED_EXTENSION_COUNT "+(group.Key==""?"(none)":group.Key)+"="+group.Count());
+            foreach(string f in group.OrderBy(n=>n,StringComparer.Ordinal)) outp.AppendLine("PLC UNSUPPORTED_EXTENSION "+f);
+        }
+        foreach(string u in r.App.UnresolvedSites) outp.AppendLine("APP "+u);
         if(r.Ladder.Notices.Count+r.App.Notices.Count!=0) {
             outp.AppendLine().AppendLine("未解釈・未対応・読取できなかった箇所（各側、先頭80件）");
             foreach(string u in r.Ladder.Notices) outp.AppendLine("PLC "+u);
@@ -1617,7 +1647,7 @@ internal static partial class PulsarProbe {
             run=new Button { Text="照合する", Anchor=AnchorStyles.Left, AutoSize=true, Name="Analyze" };
             grid.Controls.Add(run,1,3); AcceptButton=run;
             report=new TextBox { Dock=DockStyle.Fill, Multiline=true, ReadOnly=true, ScrollBars=ScrollBars.Both, WordWrap=false,
-                Font=new Font("Consolas",10), Name="Report", Text="TXTニーモニックとC#/VB.NETを読み取ります。片側だけでも調査できます。" };
+                Font=new Font("Consolas",10), Name="Report", Text="ニーモニック（.txt / .mnemonic / .mnm）とC#/VB.NETを読み取ります。片側だけでも調査できます。" };
             grid.Controls.Add(report,0,4); grid.SetColumnSpan(report,3);
             var footer=new Label { Dock=DockStyle.Fill, TextAlign=ContentAlignment.MiddleLeft,
                 Text="静的照合のみ ／ 実機・ネットワーク接続なし ／ ファイル変更なし" };

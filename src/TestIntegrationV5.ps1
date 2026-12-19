@@ -6,8 +6,8 @@ $OutputEncoding=$utf8
 $out=Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\out')
 if($out.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'OUT_LINK'}
 $exe=Join-Path $out.FullName 'PulsarProbeV5.exe'
-if((& $exe --version) -cne '0.5.2-probe'){throw 'version'}
-$root=Join-Path $out.FullName ('test-integration-'+[Guid]::NewGuid().ToString('N'))
+if((& $exe --version) -cne '0.5.3-probe'){throw 'version'}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('test-integration-'+[Guid]::NewGuid().ToString('N'))
 $lad=Join-Path $root 'ladder'
 $app=Join-Path $root 'app'
 $plc=Join-Path $lad 'mock.mnemonic'
