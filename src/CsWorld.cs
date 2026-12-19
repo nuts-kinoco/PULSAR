@@ -1026,20 +1026,25 @@ internal static partial class PulsarProbe {
         static readonly Regex LabelName=Rx(@"^(?:lbl\w*|label\d*|\w+label\d*)$");
         static readonly Regex PossibleOutput=Rx(@"(?:^|_)log$|^(?:log_?(?:info|error|warning|debug|message)|(?:show|print|display|set|update)_?(?:status|message|log)|(?:read|write|send)_?log|warn_?user)$");
         static readonly Regex OutputProjection=Rx(@"^(?:instance|default|current|error|out)$");
+        static readonly Regex ContextLogger=Rx(@"^(?:log|logger)$");
         static bool IsOutputChain(Seq x,int n) {
             // Classify the actual receiver, not ordinary members earlier in
             // the chain. Only well-known projections inherit their receiver.
-            // A factory's arguments are not part of its receiver name.
+            // ForContext() returns a logger only with a recognized logging
+            // receiver. Neither its arguments nor a property name prove that.
             int i=n;
+            bool contextFactory=false;
             while(x.At(i-1)=="." || x.At(i-1)=="?.") {
                 i-=2;
+                bool invoked=x.At(i)=="(";
                 while(x.At(i)=="(" || x.At(i)=="[") i--;
                 if(!Id(x.At(i))) break;
                 string raw=x[i].Raw;
-                if(LogReceiver.IsMatch(Words(raw))) return true;
+                if(contextFactory?ContextLogger.IsMatch(raw):LogReceiver.IsMatch(Words(raw))) return true;
                 if(i==n-2 && (Noise.IsMatch(raw) ||
                     String.Equals(x.At(n),"SetText",StringComparison.OrdinalIgnoreCase) && LabelName.IsMatch(raw))) return true;
-                if(!OutputProjection.IsMatch(raw)) break;
+                if(invoked && String.Equals(raw,"ForContext",StringComparison.OrdinalIgnoreCase)) contextFactory=true;
+                else if(!OutputProjection.IsMatch(raw)) break;
             }
             return false;
         }

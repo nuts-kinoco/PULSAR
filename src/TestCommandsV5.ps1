@@ -333,6 +333,19 @@ function Test-OutputBodies {
     Add-Line '}' 'End Sub'
     Invoke-Case -paired -reason LOG_OR_DISPLAY_UNKNOWN
 }
+function Test-OutputContextFactory {
+    Start-Case
+    Add-Line 'void Run(){' 'Sub Run()'
+    Add-Line 'Logger.ForContext("Subsystem", "device").Write("RD DM630");' 'Logger.ForContext("Subsystem", "device").Write("RD DM630")'
+    Add-Line 'Serilog.Log.ForContext("Subsystem", "device").Information("RD DM631");' 'Serilog.Log.ForContext("Subsystem", "device").Information("RD DM631")'
+    Add-Line 'Logger.Instance.ForContext("a", "b").ForContext("c", "d").Write("RD DM636");' 'Logger.Instance.ForContext("a", "b").ForContext("c", "d").Write("RD DM636")'
+    Add-Line 'port.ForContext("Subsystem", "device").Send("RD DM632");' 'port.ForContext("Subsystem", "device").Send("RD DM632")' 'read DM632 x1'
+    Add-Line 'dataLogger.Link.ForContext("Subsystem", "device").Send("RD DM633");' 'dataLogger.Link.ForContext("Subsystem", "device").Send("RD DM633")' 'read DM633 x1'
+    Add-Line 'GetChannel(Logger).ForContext("Subsystem", "device").Send("RD DM634");' 'GetChannel(Logger).ForContext("Subsystem", "device").Send("RD DM634")' 'read DM634 x1'
+    Add-Line 'Logger.ForContext.Send("RD DM635");' 'Logger.ForContext.Send("RD DM635")' 'read DM635 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
 function Test-OutputReceiverChain {
     Start-Case
     Add-Line 'void Run(){' 'Sub Run()'
@@ -1275,6 +1288,7 @@ try {
         Test-ReceiverWords
         Test-OutputBodies
         Test-OutputReceiverChain
+        Test-OutputContextFactory
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

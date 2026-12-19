@@ -80,6 +80,8 @@
 
 起点は v53 の 7bcee6a。ログらしい名前を連鎖の途中で見ただけで通信を落とす退行を修正した。直前の受け手を判定し、Instance / Default / Current / Error / Out の場合だけ手前をたどる。C# と VB の dataLogger.Link.Send と console.Port.Send は通信として残し、ログ・表示の既存分類と LOG_OR_DISPLAY_UNKNOWN は維持した。既存の試験期待値は変更していない。
 
+Log / Logger が受け手の呼出し形 ForContext(...) はログ用の取り出し口として扱う。Serilog.Log.ForContext(...).Information と Logger.ForContext(...).Write は参照に含めない。ForContext が通常のプロパティだったり、不明な通信側の受け手に付く場合は、それだけで除外しない。
+
 限界：受け手の末尾の語が log / logger / console などの呼出しは、実際は通信でも未解決を出さずに除外することがある。名前に基づく従来の判定であり、今回の修正対象外。
 
 ## 判定の読み方
