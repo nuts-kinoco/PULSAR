@@ -137,12 +137,12 @@ internal static partial class PulsarProbe {
             public Site Site;
             public string Name,Type;
             public Seq Expr;
-            public bool Frozen,Dirty;
+            public bool Frozen,Dirty,SerilogLogger;
             public Def Alias;
         }
         sealed class CallSite {
             public Site Site;
-            public string Receiver,Name,Raw;
+            public string Receiver,Name,Raw,SerilogContextReceiver;
             public int Line;
             public List<Seq> Args;
             public Method Target;
@@ -438,7 +438,7 @@ internal static partial class PulsarProbe {
             if(Regex.IsMatch(x.At(0),@"^(break|return|throw|continue|exit|goto|yield)$"))
                 foreach(var g in scope.Where(g=>g.Loop))
                     if(LeavesIteration(site,g) || x.At(0)=="yield") g.Unsafe=true;
-            int eq=x.Pos("="), name=-1;
+            int eq=x.Pos("="), name=-1, typeStart=-1, typeEnd=-1;
             string type="";
             if(vb) {
                 int k=0;
@@ -451,6 +451,9 @@ internal static partial class PulsarProbe {
                         if(x.At(p)=="new") {eq=a; p++;}
                         while(x.At(p+1)==".") p+=2;
                         type=x.At(p);
+                        if(a==name+1 && x.At(a+1)!="new" && (p+1==x.Count || x.At(p+1)=="=")) {
+                            typeStart=a+1; typeEnd=p+1;
+                        }
                     }
                 }
             } else {
@@ -458,11 +461,15 @@ internal static partial class PulsarProbe {
                 if(last>0 && Id(x.At(last)) && (Id(x.At(last-1)) || x.At(last-1)=="[" || x.At(last-1)==">") &&
                     x.At(0)!="return" && x.At(0)!="throw") {
                     name=last; type=x.At(last-1);
+                    typeStart=last-1; typeEnd=last;
+                    while(typeStart>=2 && x.At(typeStart-1)==".") typeStart-=2;
+                    if(x.At(typeStart-1)==":") typeStart=-1;
                 }
             }
             if(name>=0) {
                 var expr=eq<0?new Seq():x.Part(eq+1);
                 defs.Add(new Def {Name=site.Declared=x.At(name),Site=site,Type=type,
+                    SerilogLogger=typeStart>=0 && cmp.Equals(x.Part(typeStart,typeEnd).Text,"Serilog.ILogger"),
                     Frozen=fn!=null || x.Pos("const")>=0 || x.Pos("readonly")>=0,Expr=expr});
             }
             FindCalls(site,x,new Guard[0]);
@@ -528,7 +535,8 @@ internal static partial class PulsarProbe {
                     var extra=guards;
                     if(x.At(n-1)=="?." || x.Part(r,n).Pos("?.")>=0) extra=With(extra,Guard.Conditional());
                     if(x.At(r-1)!="new") calls.Add(new CallSite {Site=site,Name=x.At(n),Raw=x[n].Raw,Extra=extra,
-                        Receiver=r==n?"":Key(x.Part(r,n-1).Text),OutputChain=IsOutputChain(x,n),Line=x[n].Line,Args=t.Body.Split()});
+                        Receiver=r==n?"":Key(x.Part(r,n-1).Text),OutputChain=IsOutputChain(x,n),
+                        SerilogContextReceiver=FindSerilogContextReceiver(x,n),Line=x[n].Line,Args=t.Body.Split()});
                 }
                 if(vb && x.At(n)=="if" && t.S=="(") {
                     var arms=t.Body.Split();
@@ -1048,6 +1056,25 @@ internal static partial class PulsarProbe {
             }
             return false;
         }
+        static readonly Regex SerilogWrite=Rx(@"^(?:verbose|debug|information|warning|error|fatal|write)$");
+        string FindSerilogContextReceiver(Seq x,int n) {
+            // A normal ForContext(propertyName,value) call on a lexically
+            // bound Serilog.ILogger is stronger evidence than its name.
+            if(n<5 || !SerilogWrite.IsMatch(x.At(n)) ||
+                (x.At(n-1)!="." && x.At(n-1)!="?.") || x.At(n-2)!="(" ||
+                !cmp.Equals(x[n-3].Raw,"ForContext") ||
+                (x.At(n-4)!="." && x.At(n-4)!="?.")) return null;
+            var args=x[n-2].Body.Split();
+            if(args.Count!=2 || args[0].Count!=1 || args[0].At(0)!="#literal" ||
+                !args[0][0].Raw.StartsWith("\"",StringComparison.Ordinal) || args[1].Count==0 ||
+                x[n-2].Body.Last().S==",") return null;
+            int root=n-5;
+            if(!Id(x.At(root))) return null;
+            if(x.At(root-1)=="." || x.At(root-1)=="?.")
+                return x.At(root-1)=="." && root>=2 && Local(x.At(root-2)) && x.At(root-3)!="."
+                    ?Key(x.Part(root-2,root+1).Text):null;
+            return x.At(root);
+        }
         static readonly Regex Transport=Rx(@"^(?:Send(?:Async|Command|Text|Line|Data)?|Transact|Transmit|Exchange|Query|Request|ExecuteCommand|Command|SendReceive)$");
         static readonly Regex TextOperation=Rx(@"^(?:Add(?:Range|First|Last)?|Try(?:Add|GetValue|Parse)|StartsWith|EndsWith|Contains(?:Key|Value)?|Equals|Format|Append(?:Line|Format)?|Insert|(?:Last)?IndexOf(?:Any)?|Replace|Split|Join|Concat|Compare(?:To|Ordinal)?|Remove(?:All|At|Range)?|Remember|Preview)$");
         static readonly Regex OutputClass=Rx(@"^(?:StreamReader|StringWriter|FileStream|MemoryStream|ILogger)$");
@@ -1130,6 +1157,10 @@ internal static partial class PulsarProbe {
         bool OutputCall(CallSite c,CallSite[] chain=null) {
             if(c.Target!=null) return false; // Let the bound body decide.
             if(c.OutputChain || DisplayApi.IsMatch(c.Name)) return true;
+            if(c.SerilogContextReceiver!=null) {
+                var logger=Receiver(c.Site,c.SerilogContextReceiver);
+                if(logger!=null && logger.SerilogLogger) return true;
+            }
             if(c.Args.Any(a=>(a.Pos("=>")>=0 || vb && a.Pos("function")>=0) &&
                 (a.Pos(vb?"=":"==")>=0 || a.Any(t=>cmp.Equals(t.S,Key("Equals")))))) return true;
             return c.Receiver!="" && OutputReceiver(c.Site,c.Receiver,new HashSet<Def>(),false,chain,0);

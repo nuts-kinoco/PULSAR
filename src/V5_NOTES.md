@@ -82,6 +82,8 @@
 
 Log / Logger が受け手の呼出し形 ForContext(...) はログ用の取り出し口として扱う。Serilog.Log.ForContext(...).Information と Logger.ForContext(...).Write は参照に含めない。ForContext が通常のプロパティだったり、不明な通信側の受け手に付く場合は、それだけで除外しない。
 
+明示的に Serilog.ILogger と宣言した受け手では、文字列キーと値を取る ForContext の後に Information / Warning 等の既知ログAPIを呼んだ場合に限り、受け手名に依らず除外する。同名でも異なる型や Send はこの規則では除外しない。型引数付き ForContext の既存判定は変えない。
+
 限界：受け手の末尾の語が log / logger / console などの呼出しは、実際は通信でも未解決を出さずに除外することがある。名前に基づく従来の判定であり、今回の修正対象外。
 
 ## 判定の読み方

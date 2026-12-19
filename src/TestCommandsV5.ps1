@@ -346,6 +346,25 @@ function Test-OutputContextFactory {
     Add-Line '}' 'End Sub'
     Invoke-Case -paired
 }
+function Test-TypedSerilogContext {
+    Start-Case
+    Add-Line 'private Serilog.ILogger _logger = Serilog.Log.Logger;' 'Private _logger As Serilog.ILogger = Serilog.Log.Logger'
+    Add-Line 'void Logs(){' 'Sub Logs()'
+    Add-Line 'Serilog.ILogger appLogger = Serilog.Log.Logger;' 'Dim appLogger As Serilog.ILogger = Serilog.Log.Logger'
+    Add-Line 'appLogger.ForContext("Machine", "demo").Information("RD DM655");' 'appLogger.ForContext("Machine", "demo").Information("RD DM655")'
+    Add-Line '_logger.ForContext("Machine", "demo").Information("RD DM656");' '_logger.ForContext("Machine", "demo").Information("RD DM656")'
+    Add-Line 'appLogger.ForContext("Machine", "demo").Send("RD DM657");' 'appLogger.ForContext("Machine", "demo").Send("RD DM657")' 'read DM657 x1'
+    Add-Line '}' 'End Sub'
+    Add-Line 'void Transport(){' 'Sub Transport()'
+    Add-Line 'Vendor.IChannel appLogger = Connect();' 'Dim appLogger As Vendor.IChannel = Connect()'
+    Add-Line 'Vendor.ILogger _logger = Connect();' 'Dim _logger As Vendor.ILogger = Connect()'
+    Add-Line 'Vendor.Serilog.ILogger other = Connect();' 'Dim other As Vendor.Serilog.ILogger = Connect()'
+    Add-Line 'appLogger.ForContext("Machine", "demo").Send("RD DM658");' 'appLogger.ForContext("Machine", "demo").Send("RD DM658")' 'read DM658 x1'
+    Add-Line '_logger.ForContext("Machine", "demo").Information("RD DM659");' '_logger.ForContext("Machine", "demo").Information("RD DM659")' 'read DM659 x1'
+    Add-Line 'other.ForContext("Machine", "demo").Information("RD DM660");' 'other.ForContext("Machine", "demo").Information("RD DM660")' 'read DM660 x1'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
 function Test-OutputReceiverChain {
     Start-Case
     Add-Line 'void Run(){' 'Sub Run()'
@@ -1289,6 +1308,7 @@ try {
         Test-OutputBodies
         Test-OutputReceiverChain
         Test-OutputContextFactory
+        Test-TypedSerilogContext
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"
