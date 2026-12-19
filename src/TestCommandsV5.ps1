@@ -333,6 +333,18 @@ function Test-OutputBodies {
     Add-Line '}' 'End Sub'
     Invoke-Case -paired -reason LOG_OR_DISPLAY_UNKNOWN
 }
+function Test-OutputReceiverChain {
+    Start-Case
+    Add-Line 'void Run(){' 'Sub Run()'
+    Add-Line 'dataLogger.Link.Send("RD DM742");' 'dataLogger.Link.Send("RD DM742")' 'read DM742 x1'
+    Add-Line 'console.Port.Send("RD DM744");' 'console.Port.Send("RD DM744")' 'read DM744 x1'
+    Add-Line 'dataLogger.Link.Current.Send("RD DM746");' 'dataLogger.Link.Current.Send("RD DM746")' 'read DM746 x1'
+    Add-Line 'console.Port.Default.Out.Send("RD DM748");' 'console.Port.Default.Out.Send("RD DM748")' 'read DM748 x1'
+    Add-Line 'Logger.Instance.Current.Send("RD DM750");' 'Logger.Instance.Current.Send("RD DM750")'
+    Add-Line 'Console.Error.Out.Send("RD DM752");' 'Console.Error.Out.Send("RD DM752")'
+    Add-Line '}' 'End Sub'
+    Invoke-Case -paired
+}
 function Test-ReceiverWords {
     Start-Case
     Add-Line 'void Run(){' 'Sub Run()'
@@ -1262,6 +1274,7 @@ try {
         Test-FrameChoice
         Test-ReceiverWords
         Test-OutputBodies
+        Test-OutputReceiverChain
         "PASS $lang commands, senders, devices and negatives"
     }
     "PASS commands fixtures=$runs assertions=$checks refs=$references unresolved=$unknown"

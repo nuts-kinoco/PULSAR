@@ -76,6 +76,12 @@
 - 本体を特定できればラベルの Text への代入だけの関数やファイル・ロガーへの出力だけの関数も除外する。`ShowStatus` や `SendLog` が引数を送信していれば、呼出し元の参照を残す。
 - 名前だけでは用途を決められない `Log`、`ShowStatus`、`ShowLog`、`PrintLog`、`DisplayMessage`、`WarnUser`、`ReadLog` 等にコマンドを渡した場合、呼出し行に `UNRESOLVED_LOG_OR_DISPLAY_UNKNOWN` を残す。`APP_REF` と `REGISTERED` には加えない。正規化した番地がラダーにあり、ほかの根拠がない場合だけ `MENTION_CHECK` として最初の未解決行を示す。別に通信の根拠がある場合の分類は変えない。
 
+## 0.5.3 R8.1 の変更
+
+起点は v53 の 7bcee6a。ログらしい名前を連鎖の途中で見ただけで通信を落とす退行を修正した。直前の受け手を判定し、Instance / Default / Current / Error / Out の場合だけ手前をたどる。C# と VB の dataLogger.Link.Send と console.Port.Send は通信として残し、ログ・表示の既存分類と LOG_OR_DISPLAY_UNKNOWN は維持した。既存の試験期待値は変更していない。
+
+限界：受け手の末尾の語が log / logger / console などの呼出しは、実際は通信でも未解決を出さずに除外することがある。名前に基づく従来の判定であり、今回の修正対象外。
+
 ## 判定の読み方
 
 - アプリで解決した番地のうち、正規化前の字面が `[BW][A-F]+` だけで構成される場合は、大文字小文字を区別せずに根拠を調べる。`B0F`、`W1A`、`WF0` は数字を含む。先頭ゼロを除いた後に `BF` になっても参照を残す。
